@@ -11,6 +11,10 @@
 //   --system-print N   print processor, memory and battery N times, then quit
 //   --ai-print         print every AI tool and what it is doing, then quit
 //   --ai-report N W    a tool's hook saying what it does: its name, then working, needs, done or closed
+//   --claude-hook      Claude Code starts this itself: hands its event to the running island
+//   --claude-hooks W   on or off: puts those hooks into Claude Code's settings.json, or takes them out
+//   --ask FILE         with --picture --open: a permission request from this file (add --hold)
+//   --doing TEXT       with --picture: the bar saying Claude does this
 //   --usage-print      print the Claude plan usage it can read, then quit
 //   --ai WORD          pretend the first tool is: working, done, needs, open or closed
 //   --ai-name NAME     with --ai: pretend it of this tool instead
@@ -31,6 +35,7 @@
 
 mod ai;
 mod alerts;
+mod ask;
 mod bible;
 mod calendar;
 mod canvas;
@@ -40,6 +45,8 @@ mod emu;
 mod game;
 mod github;
 mod home;
+mod hooks;
+mod json;
 mod startup;
 mod media;
 mod screen;
@@ -48,7 +55,7 @@ mod usage;
 mod win;
 
 use canvas::Canvas;
-use home::{Preset, State, ALERT_ROOM, OPEN, PILL, TUCKED, TUCKED_FOCUS};
+use home::{Preset, Shown, State, ALERT_ROOM, OPEN, PILL, TUCKED, TUCKED_DOING};
 use media::{Command, Link};
 use std::cell::RefCell;
 use std::mem::zeroed;
@@ -86,6 +93,9 @@ struct App {
     calendar: calendar::Shared,
     shown_focus: u64,
     shown_saver: (bool, bool),
+    asks: ask::Shared,  // what Claude Code's hooks say
+    guard: ask::Guard,  // whether a press on Allow or Deny is meant
+    began_on_ask: bool, // the press now going on began on the request's card
     tucked: bool, // should be smaller, against the top edge
     tuck: f32,    // 0 = full bar, 1 = tucked; moves towards `tucked`
     popped: f32,  // 0 = normal, 1 = wide enough for an alert
@@ -114,7 +124,56 @@ impl App {
     }
 
     fn tucked_width_goal(&self) -> f32 {
-        if self.state.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }
+        self.state.tucked_width()
+    }
+
+    /// Whether the full bar is wider now, to say something.
+    fn pop_goal(&self) -> f32 {
+        if self.state.alerts.showing().is_some() || (!self.tucked && self.state.bar_words().is_some()) { 1.0 } else { 0.0 }
+    }
+
+    /// Takes in what Claude Code's hooks say, and an answer being held. True if the picture changed.
+    fn ask_tick(&mut self, claude: Option<[usize; 3]>, now: Instant) -> bool {
+        self.asks.switch(claude.is_some());
+        if self.progress == 0.0 && !self.opening {
+            self.state.put_off.clear();
+        }
+        // an interrupted session says nothing, so its own file has to agree that it works
+        let doing = self.asks.doing(now).filter(|_| claude.is_some_and(|c| c[0] > 0));
+        let mut changed = doing != self.state.doing;
+        self.state.doing = doing;
+        let (ask, waiting) = self.asks.waiting(&self.state.put_off);
+        let before = self.state.ask.as_ref().map(|s| (s.ask.id, s.waiting, s.armed));
+        match ask {
+            Some(ask) if before.is_some_and(|b| b.0 == ask.id) => self.state.ask.as_mut().into_iter().for_each(|s| s.waiting = waiting),
+            Some(ask) => {
+                let lines = home::ask_lines(&mut self.canvas, &ask);
+                self.state.ask = Some(Shown { ask, lines, waiting, armed: false, hold: None });
+            }
+            None => self.state.ask = None,
+        }
+        if before.map(|b| b.0) != self.state.ask.as_ref().map(|s| s.ask.id) && !self.state.settings {
+            (self.state.from, self.state.intro) = (self.state.preset, 0.0); // comes in as a page does
+        }
+        // in view: fully open, staying so, and settled on this very request
+        let open = self.progress == 1.0 && self.opening && !self.hidden && self.state.hover.is_some() && !self.state.settings && self.state.intro > 0.6;
+        let id = self.state.ask.as_ref().filter(|s| open && s.lines.is_some()).map(|s| s.ask.id);
+        self.guard.see(id, now);
+        let over = self.state.hover.and_then(|(x, y)| home::ask_button(&self.state, x, y));
+        if let Some((id, answer)) = self.guard.look(button_down(), over, now) {
+            let given = self.asks.answer(id, answer);
+            println!("{:.2}s answer {answer:?} given={given}", self.started.elapsed().as_secs_f32());
+            if given {
+                self.state.alerts.say(if answer == ask::Answer::Allow { "Allowed".into() } else { "Denied".into() }, now);
+            }
+            changed = true;
+        }
+        let (armed, hold) = (id.is_some() && self.guard.armed(now), self.guard.holding(now));
+        if let Some(shown) = &mut self.state.ask {
+            changed |= shown.armed != armed || shown.hold != hold;
+            (shown.armed, shown.hold) = (armed, hold);
+        }
+        changed || before != self.state.ask.as_ref().map(|s| (s.ask.id, s.waiting, s.armed))
     }
 
     /// Whether the bar is still on its way between the two shapes.
@@ -160,6 +219,7 @@ impl App {
         let p = self.progress;
         self.state.t = self.started.elapsed().as_secs_f32();
         let (tuck, from) = (self.eased_tuck(), self.closed());
+        self.state.room = ALERT_ROOM * self.popped * self.popped * (3.0 - 2.0 * self.popped);
         let c = &mut self.canvas;
         c.light = self.state.light;
         c.clear(veil(c.light));
@@ -192,6 +252,7 @@ impl App {
         // closed again, which also frees the large drawing surface
         (self.progress, self.opening, self.inside_since, self.outside_since) = (0.0, false, None, None);
         self.popped = 0.0;
+        self.guard.see(None, Instant::now());
         self.media.set_open(false);
         self.state.game.update(false);
         self.last_tick = Instant::now();
@@ -281,20 +342,21 @@ impl App {
         }
         let claude = self.state.tools.iter().find(|t| t.is_claude() && t.on).map(|t| t.counts);
         self.state.alerts.claude(claude, now);
+        changed |= self.ask_tick(claude, now);
         if self.state.alerts.tick(now, self.progress == 0.0 && !self.opening) {
             println!("{age:.2}s alert {:?}", self.state.alerts.showing().map(|a| &a.text));
             changed = true;
         }
         // only changes while closed, so an open island never jumps
         if self.progress == 0.0 {
-            let tucked = !self.stay_open && self.state.alerts.showing().is_none() && status != ai::Status::NeedsYou && maximized_in_front();
+            let tucked = !self.stay_open && self.state.alerts.showing().is_none() && self.state.ask.is_none() && status != ai::Status::NeedsYou && maximized_in_front();
             if tucked != self.tucked {
                 println!("{age:.2}s {}", if tucked { "tucked" } else { "untucked" });
                 self.tucked = tucked;
                 changed = true;
             }
         }
-        let pop = if self.state.alerts.showing().is_some() { 1.0 } else { 0.0 };
+        let pop = self.pop_goal();
         if self.popped != pop {
             let step = passed.min(0.017) / TUCK_TIME;
             self.popped += (pop - self.popped).clamp(-step, step);
@@ -306,7 +368,7 @@ impl App {
             let goal = if self.tucked { 1.0 } else { 0.0 };
             self.tuck += (goal - self.tuck).clamp(-step, step);
             let width = self.tucked_width_goal();
-            let reach = step * (TUCKED_FOCUS - TUCKED.0);
+            let reach = step * (TUCKED_DOING - TUCKED.0);
             self.tucked_width += (width - self.tucked_width).clamp(-reach, reach);
             changed = true;
         }
@@ -417,7 +479,7 @@ unsafe fn on_timer(hwnd: Handle) {
             app.draw();
         }
         // tick quickly while something is happening, slowly while resting
-        let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking() || app.popped != if app.state.alerts.showing().is_some() { 1.0 } else { 0.0 };
+        let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking() || app.popped != app.pop_goal();
         let needs_you = app.state.status() == ai::Status::NeedsYou;
         Ok((changed, busy, needs_you, app.size(), app.top()))
     });
@@ -450,9 +512,32 @@ unsafe extern "system" fn window_proc(hwnd: Handle, message: u32, wparam: usize,
         0x0014 => 1, // no background wipe
         0x0021 => 3, // clicking never takes focus
         0x0113 => { on_timer(hwnd); 0 }
+        0x0201 => { // the button goes down: only the start of holding Allow or Deny
+            let real = by_hand();
+            with_app(|app| {
+                let (x, y) = ((lparam & 0xFFFF) as i16 as f32 / app.scale, ((lparam >> 16) & 0xFFFF) as i16 as f32 / app.scale);
+                let open = app.progress == 1.0;
+                app.began_on_ask = open && home::on_ask(&app.state, x, y);
+                let on = if open { home::ask_button(&app.state, x, y) } else { None };
+                app.guard.press(on, real, Instant::now());
+                if on.is_some() && app.guard.holding(Instant::now()).is_none() {
+                    println!("press refused, by hand: {real}");
+                }
+            });
+            0
+        }
         0x0202 => { // left click
             let (px, py) = ((lparam & 0xFFFF) as i16 as f32, ((lparam >> 16) & 0xFFFF) as i16 as f32);
             let changed = with_app(|app| {
+                app.guard.cancel();
+                // a press that began on a request never reaches anything else
+                if std::mem::take(&mut app.began_on_ask) {
+                    if app.progress == 1.0 && home::ask_click(&mut app.state, px / app.scale, py / app.scale) {
+                        app.draw();
+                        return true;
+                    }
+                    return false;
+                }
                 if app.progress != 1.0 {
                     return false;
                 }
@@ -592,6 +677,7 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
     if let Some(text) = std::env::args().skip_while(|a| a != "--alert").nth(1) {
         state.alerts.say(text, Instant::now());
     }
+    state.doing = std::env::args().skip_while(|a| a != "--doing").nth(1);
     state.usage.update();
     let mut link = Link::start();
     link.set_open(true);
@@ -615,7 +701,16 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
         state.saver_tick();
     }
     let tuck = if has("--tucked") { 1.0 } else { 0.0 };
-    let small = if tuck > 0.0 { (if state.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }, TUCKED.1) } else { PILL };
+    let request = std::env::args().skip_while(|a| a != "--ask").nth(1).and_then(|f| std::fs::read_to_string(f).ok());
+    if let Some(text) = request {
+        let asks = ask::Shared::default();
+        asks.event(&text, Instant::now());
+        let mut c = Canvas::new(8, 8, scale);
+        state.ask = asks.waiting(&[]).0.map(|ask| Shown { lines: home::ask_lines(&mut c, &ask), ask, waiting: 2, armed: true, hold: has("--hold").then_some((ask::Answer::Allow, 0.6)) });
+    }
+    let wide = if state.bar_words().is_some() { ALERT_ROOM } else { 0.0 };
+    state.room = wide;
+    let small = if tuck > 0.0 { (state.tucked_width(), TUCKED.1) } else { (PILL.0 + wide, PILL.1) };
     let size = if open { OPEN } else { small };
     let mut c = Canvas::new((size.0 * scale).round() as i32, (size.1 * scale).round() as i32, scale);
     c.light = if std::env::args().any(|a| a == "--dark") { false } else if std::env::args().any(|a| a == "--light") { true } else { state.light };
@@ -671,6 +766,13 @@ fn main() {
     if flag("--emu-print") {
         return emu::print();
     }
+    if flag("--claude-hook") {
+        return hooks::run();
+    }
+    if let Some(word) = value("--claude-hooks") {
+        println!("{}", hooks::switch(&word));
+        return;
+    }
     if flag("--ai-print") {
         return ai::print();
     }
@@ -720,6 +822,9 @@ fn main() {
             calendar: calendar::start(),
             shown_focus: 0,
             shown_saver: (false, false),
+            asks: ask::start(),
+            guard: ask::Guard::default(),
+            began_on_ask: false,
             tucked: false,
             tuck: 0.0,
             popped: 0.0,

@@ -21,6 +21,7 @@ use crate::github::{self, Check, Feed};
 use crate::media::{Command, Now};
 use crate::system::{Stats, HISTORY};
 use crate::alerts::Alerts;
+use crate::ask::{Answer, Ask};
 use crate::usage::Usage;
 use crate::win::local_time;
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ pub const TUCKED: (f32, f32) = (112.0, 20.0);
 pub const ALERT_ROOM: f32 = 70.0;
 /// How wide it is when the focus timer has to fit too.
 pub const TUCKED_FOCUS: f32 = 140.0;
+/// And when it says what Claude is doing.
+pub const TUCKED_DOING: f32 = 220.0;
 pub const OPEN: (f32, f32) = (440.0, 340.0);
 
 /// The one dark colour, for glyphs on solid buttons.
@@ -114,6 +117,10 @@ pub struct State {
     pub show_saver: bool,            // say when battery saver is on (remembered in Documents\Island\battery-saver.txt)
     pub saver_since: Option<Instant>, // when battery saver was seen turning on
     pub alerts: Alerts,            // brief messages on the small bar
+    pub doing: Option<String>,     // what Claude is doing right now
+    pub ask: Option<Shown>,        // the permission request in front
+    pub put_off: Vec<u64>,         // requests put off with Later, until the island closes
+    pub room: f32,                 // how much wider than usual the full bar is
     pub light: bool,               // light theme (remembered in Documents\Island\theme.txt)
 }
 
@@ -148,6 +155,10 @@ impl State {
             show_saver: saver::shown(),
             saver_since: None,
             alerts: Alerts::default(),
+            doing: None,
+            ask: None,
+            put_off: Vec::new(),
+            room: 0.0,
             light: theme::light(),
         }
     }
@@ -167,6 +178,24 @@ impl State {
     /// What the most important AI tool is doing.
     pub fn status(&self) -> Status {
         ai::lead(&self.tools).map_or(Status::Closed, |t| t.status)
+    }
+    /// Whether the permission request has the open island.
+    pub fn asking(&self) -> bool {
+        self.ask.is_some() && !self.settings
+    }
+    /// What the bar says about Claude, unless something more important has it.
+    pub fn bar_words(&self) -> Option<(Rgb, &str)> {
+        if self.focus_showing() || self.focus_done.is_some() || self.saver_announcing() {
+            return None;
+        }
+        match &self.ask {
+            Some(shown) => Some((YELLOW, if shown.lines.is_some() { "Claude asks: allow?" } else { "Claude asks you" })),
+            None => self.doing.as_deref().map(|d| (ORANGE, d)),
+        }
+    }
+    /// How wide the tucked bar wants to be.
+    pub fn tucked_width(&self) -> f32 {
+        if self.bar_words().is_some() { TUCKED_DOING } else if self.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }
     }
     /// Whether Claude's plan usage is wanted.
     fn claude_on(&self) -> bool {
@@ -331,6 +360,13 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
         c.fade = long;
         c.circle(99.0, y, 3.0, LIME, 0.95);
         tinted(c, LIME, |c| c.text(112.0, y, 13.0, 600, 0.95, 0, "Saver on"));
+    } else if let Some((tone, text)) = state.bar_words() {
+        c.circle(dot, y, mix(3.0, 2.5), tone, 0.95);
+        let badges = match (saver, state.restart_due()) { (true, true) => 34.0, (true, false) => 20.0, (false, true) => 14.0, _ => 0.0 };
+        c.fade = long;
+        c.text_in(words, y, 12.0, 400, 0.85, 96.0 + state.room - badges, text);
+        c.fade = short;
+        c.text_in(words, y, 11.0, 400, 0.85, TUCKED_DOING - 110.0 - if state.restart_due() { 10.0 } else { 0.0 }, text);
     } else {
         c.fade = long;
         if now.has_media {
@@ -347,15 +383,15 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     // battery saver: a lime leaf badge, at the right of the full bar and the left of the small one
     if saver {
         c.fade = long;
-        saver_badge(c, if state.restart_due() { 187.0 } else { 203.0 }, y, 8.0);
+        saver_badge(c, state.room + if state.restart_due() { 187.0 } else { 203.0 }, y, 8.0);
         c.fade = short;
         saver_badge(c, 14.0, y, 6.5);
     }
     c.fade = base;
     // a restart is due: a small yellow dot at the right end
     if state.restart_due() {
-        let end = if state.focus_showing() { TUCKED_FOCUS - 8.0 } else { TUCKED.0 - 11.0 };
-        c.circle(mix(206.0, end), y, mix(3.0, 2.5), YELLOW, 0.95);
+        let end = state.tucked_width() - if state.focus_showing() { 8.0 } else { 11.0 };
+        c.circle(mix(206.0 + state.room, end), y, mix(3.0, 2.5), YELLOW, 0.95);
     }
 }
 
@@ -370,7 +406,7 @@ pub fn open(c: &mut Canvas, state: &State) {
     c.text(18.0, 25.0, 22.0, 600, 1.0, 0, &clock());
     // with the saver chip there too, the long date has no room
     c.text(90.0, 27.0, 12.0, 400, 0.6, 0, &if state.saver_showing() { short_date() } else { date() });
-    let page = if state.settings { "Settings" } else { state.preset.name() };
+    let page = if state.settings { "Settings" } else if state.asking() { "Claude" } else { state.preset.name() };
     tinted(c, accent, |c| c.text(338.0, 27.0, 10.5, 600, 0.9, 2, &page.to_uppercase()));
     if state.saver_showing() {
         // on every page: a solid lime chip
@@ -385,6 +421,15 @@ pub fn open(c: &mut Canvas, state: &State) {
     if state.settings {
         enter(c, state, base, 1);
         settings(c, state);
+        enter(c, state, base, 2);
+        bottom_bar(c, state);
+        c.fade = base;
+        c.shift_y = 0.0;
+        return;
+    }
+    if state.asking() {
+        enter(c, state, base, 1);
+        ask_card(c, state);
         enter(c, state, base, 2);
         bottom_bar(c, state);
         c.fade = base;
@@ -1535,7 +1580,10 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
     }
     for (i, preset) in Preset::ALL.into_iter().enumerate() {
         if (x - button_x(i)).hypot(y - BUTTON_Y) <= 18.0 {
-            if preset != state.preset || state.settings {
+            if preset != state.preset || state.settings || state.asking() {
+                if let Some(shown) = state.ask.take() {
+                    state.put_off.push(shown.ask.id); // the cards are wanted instead
+                }
                 state.settings = false;
                 state.from = state.preset;
                 state.preset = preset;
@@ -1556,6 +1604,9 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
     }
     if state.settings {
         return settings_click(state, x, y); // the cards underneath are not there
+    }
+    if state.asking() {
+        return None; // nor are they under a request, which is answered by holding (see ask.rs)
     }
     if saver_click(state, x, y) {
         return Some(Command::Wake);
@@ -1627,6 +1678,122 @@ fn create_click(state: &State, x: f32, y: f32) -> Option<Command> {
     None
 }
 
+// ---- Claude asks ----
+
+/// The permission request in front, as it is drawn.
+pub struct Shown {
+    pub ask: Ask,
+    pub lines: Option<Vec<(bool, String)>>, // all of it, line by line; None = it cannot be answered here
+    pub waiting: usize,
+    pub armed: bool,
+    pub hold: Option<(Answer, f32)>,
+}
+
+const ASK: (f32, f32, f32, f32) = (12.0, 48.0, 416.0, 240.0);
+const DENY: (f32, f32, f32, f32) = (24.0, 246.0, 150.0, 32.0);
+const ALLOW: (f32, f32, f32, f32) = (266.0, 246.0, 150.0, 32.0);
+const ASK_LATER: (f32, f32, f32, f32) = (366.0, 56.0, 52.0, 22.0);
+const ASK_LINES: usize = 9;
+const ASK_ROOM: f32 = 380.0;
+
+/// Text cut into lines of so many letters without losing one. True = a line of its own, not the
+/// rest of the one above.
+fn cut(text: &str, letters: usize) -> Vec<(bool, String)> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let all: Vec<char> = line.chars().collect();
+        let mut at = 0;
+        loop {
+            let end = (at + letters.max(1)).min(all.len());
+            lines.push((at == 0, all[at..end].iter().collect()));
+            at = end;
+            if at >= all.len() {
+                break;
+            }
+        }
+    }
+    lines
+}
+
+/// The request's lines, if every one of them fits on the card.
+pub fn ask_lines(c: &mut Canvas, ask: &Ask) -> Option<Vec<(bool, String)>> {
+    let text = ask.detail.as_ref()?;
+    c.mono = true;
+    let letters = (ASK_ROOM / (c.width(11.0, 400, &"M".repeat(50)) / 50.0)) as usize;
+    let lines = cut(text, letters);
+    let fits = lines.len() <= ASK_LINES && lines.iter().all(|(_, line)| c.width(11.0, 400, line) <= ASK_ROOM + 2.0);
+    c.mono = false;
+    fits.then_some(lines)
+}
+
+fn ask_card(c: &mut Canvas, state: &State) {
+    let Some(shown) = &state.ask else { return };
+    let base = c.fade;
+    c.tile(ASK.0, ASK.1, ASK.2, ASK.3);
+    c.text_in(24.0, 68.0, 14.0, 600, 1.0, 330.0, &shown.ask.title);
+    let more = if shown.waiting > 1 { format!("{}  \u{00B7}  {} more waiting", shown.ask.place, shown.waiting - 1) } else { shown.ask.place.clone() };
+    c.text_in(24.0, 88.0, 11.0, 400, 0.55, 330.0, &more);
+    let later = lit(state, ASK_LATER.0, ASK_LATER.1, ASK_LATER.2, ASK_LATER.3);
+    c.rect(ASK_LATER.0, ASK_LATER.1, ASK_LATER.2, ASK_LATER.3, 11.0, WHITE, 0.08 + 0.08 * later);
+    c.text(ASK_LATER.0 + ASK_LATER.2 / 2.0, ASK_LATER.1 + 10.5, 11.0, 400, 0.7, 1, "Later");
+    let Some(lines) = &shown.lines else {
+        let special = matches!(shown.ask.title.as_str(), "Claude has a question" | "Claude has a plan to show you");
+        c.text(220.0, 160.0, 13.0, 600, 0.9, 1, "Answer this one in Claude");
+        if !special {
+            c.text(220.0, 182.0, 11.5, 400, 0.6, 1, "It cannot be shown here completely.");
+        }
+        return;
+    };
+    c.rect(24.0, 102.0, 392.0, 134.0, 8.0, WHITE, 0.05);
+    c.mono = true;
+    for (i, (first, line)) in lines.iter().enumerate() {
+        let y = 112.0 + i as f32 * 14.0;
+        if *first {
+            c.text(27.0, y, 10.0, 400, 0.4, 0, "\u{203A}");
+        }
+        c.text(34.0, y, 11.0, 400, 0.95, 0, line);
+    }
+    c.mono = false;
+    for (place, answer, tone, words) in [(DENY, Answer::Deny, RED, "Hold to deny"), (ALLOW, Answer::Allow, GREEN, "Hold to allow")] {
+        let (x, y, w, h) = place;
+        let part = shown.hold.filter(|(a, _)| *a == answer).map_or(0.0, |(_, part)| part);
+        c.fade = base * if shown.armed { 1.0 } else { 0.35 }; // not yet
+        let over = if shown.armed { lit(state, x, y, w, h) } else { 0.0 };
+        c.rect(x, y, w, h, 10.0, tone, 0.10 + 0.08 * over);
+        if part > 0.0 {
+            c.rect(x, y, (w * part).max(20.0), h, 10.0, tone, 0.45);
+        }
+        c.outline(x, y, w, h, 10.0, tone, 0.5);
+        tinted(c, tone, |c| c.text(x + w / 2.0, y + h / 2.0 - 0.5, 12.0, 600, 1.0, 1, words));
+    }
+    c.fade = base;
+}
+
+/// The answer button at this place, if there is one.
+pub fn ask_button(state: &State, x: f32, y: f32) -> Option<Answer> {
+    if !state.asking() || state.ask.as_ref()?.lines.is_none() {
+        return None;
+    }
+    [(ALLOW, Answer::Allow), (DENY, Answer::Deny)].into_iter().find(|(place, _)| inside(*place, x, y)).map(|(_, answer)| answer)
+}
+
+/// Whether this place belongs to the request's card.
+pub fn on_ask(state: &State, x: f32, y: f32) -> bool {
+    state.asking() && inside(ASK, x, y)
+}
+
+/// A press that began and ended on the card: only Later does anything.
+pub fn ask_click(state: &mut State, x: f32, y: f32) -> bool {
+    if !on_ask(state, x, y) || !inside(ASK_LATER, x, y) {
+        return false;
+    }
+    if let Some(shown) = state.ask.take() {
+        state.put_off.push(shown.ask.id);
+        (state.from, state.intro) = (state.preset, 0.0);
+    }
+    true
+}
+
 // ---- closing ----
 
 const CLOSE: (f32, f32) = (414.0, 26.0);
@@ -1689,6 +1856,17 @@ mod theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_letter_of_a_request_is_lost() {
+        let text = "one  two\n\nthree      four five ";
+        for letters in 1..40 {
+            let lines = super::cut(text, letters);
+            let whole: String = lines.iter().enumerate().map(|(i, (first, l))| if *first && i > 0 { format!("\n{l}") } else { l.clone() }).collect();
+            assert_eq!(whole, text);
+            assert!(lines.iter().all(|(_, l)| l.chars().count() <= letters));
+        }
+    }
 
     #[test]
     fn a_switch_saves_and_an_older_look_does_not_undo_it() {

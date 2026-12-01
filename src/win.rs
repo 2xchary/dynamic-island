@@ -50,6 +50,8 @@ extern "system" {
     pub fn GetCursorPos(point: *mut Point) -> i32;
     pub fn GetWindowRect(h: Handle, rect: *mut Rect) -> i32;
     pub fn ShowWindow(h: Handle, how: i32) -> i32;
+    pub fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetCurrentInputMessageSource(source: *mut [u32; 2]) -> i32;
     fn GetForegroundWindow() -> Handle;
     fn IsZoomed(h: Handle) -> i32;
 }
@@ -85,6 +87,17 @@ extern "system" {
 pub fn screen_state() -> i32 {
     let mut state = 0;
     if unsafe { SHQueryUserNotificationState(&mut state) } == 0 { state } else { 0 }
+}
+
+/// Whether the mouse message being handled came from a real device, not from a program.
+pub fn by_hand() -> bool {
+    let mut source = [0u32; 2]; // device, origin
+    unsafe { GetCurrentInputMessageSource(&mut source) != 0 && source[1] == 1 }
+}
+
+/// Whether the main mouse button is down right now.
+pub fn button_down() -> bool {
+    unsafe { GetAsyncKeyState(if GetSystemMetrics(23) != 0 { 2 } else { 1 }) < 0 }
 }
 
 /// Whether the window in front is maximized on the main screen.

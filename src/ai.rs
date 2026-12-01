@@ -5,7 +5,8 @@
 //   - its window shows a stop button, so it is writing a reply (Working); see screen.rs,
 //   - it reports by itself: "island.exe --ai-report NAME working|needs|done|closed", which any
 //     tool with hooks can call. Claude Code's own session files count as reports too.
-// Only program names, button names and those words are read, never conversations.
+// Only program names, button names and those words are read, never conversations. (Claude Code can
+// also be asked to tell the tools and commands it uses: ask.rs.)
 
 use crate::canvas::Rgb;
 use crate::claude;

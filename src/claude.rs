@@ -1,6 +1,7 @@
 // What Claude Code's sessions report (one of the signals in ai.rs). Claude Code keeps one small file per running session in
 // ~/.claude/sessions with its process number and a status. The island only reads
-// those two things (never conversations) and changes nothing.
+// those two things (never conversations) and changes nothing. Only when its hooks are switched on
+// (hooks.rs) does Claude Code also hand it the tools and commands it uses; see ask.rs.
 
 use crate::ai::Status;
 
@@ -50,6 +51,16 @@ fn read_one(text: &str) -> Option<&str> {
 
 /// The raw words of every running session.
 fn words() -> Vec<String> {
+    texts().iter().filter_map(|text| read_one(text).map(str::to_owned)).collect()
+}
+
+/// The raw word of one session, if it is still running.
+pub fn status_of(session: &str) -> Option<String> {
+    let mine = |text: &str| crate::json::parse(text).is_some_and(|n| n.word("sessionId") == Some(session));
+    texts().iter().filter(|text| mine(text)).find_map(|text| read_one(text).map(str::to_owned))
+}
+
+fn texts() -> Vec<String> {
     let folder = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| std::path::Path::new(&home).join(".claude")));
@@ -59,7 +70,6 @@ fn words() -> Vec<String> {
         .map(|file| file.path())
         .filter(|path| path.extension().is_some_and(|e| e == "json"))
         .filter_map(|path| std::fs::read_to_string(path).ok())
-        .filter_map(|text| read_one(&text).map(str::to_owned))
         .collect()
 }
 

@@ -51,6 +51,7 @@ pub struct Canvas {
     pub shift_y: f32, // moves everything down (cards sliding in)
     pub ink: Rgb,     // the colour text is drawn in
     pub light: bool,  // light theme: greys are flipped and colours deepened (see `themed`)
+    pub mono: bool,   // text in letters of one width, for commands
     raw: bool,        // draw colours exactly as given, for the light theme's white glass
 }
 
@@ -87,7 +88,7 @@ fn round_box(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
 
 impl Canvas {
     pub fn new(w: i32, h: i32, scale: f32) -> Canvas {
-        Canvas { picture: Bitmap::new(w, h), mask: Bitmap::new(64, 64), w, h, scale, shift_x: 0.0, fade: 1.0, shift_y: 0.0, ink: WHITE, light: false, raw: false }
+        Canvas { picture: Bitmap::new(w, h), mask: Bitmap::new(64, 64), w, h, scale, shift_x: 0.0, fade: 1.0, shift_y: 0.0, ink: WHITE, light: false, mono: false, raw: false }
     }
 
     pub fn dc(&self) -> Handle {
@@ -233,10 +234,10 @@ impl Canvas {
     }
 
     /// How wide a piece of text would be.
-    fn width(&self, size: f32, weight: i32, text: &str) -> f32 {
+    pub fn width(&self, size: f32, weight: i32, text: &str) -> f32 {
         let chars = wide(text);
         unsafe {
-            let face = wide("Segoe UI");
+            let face = wide(if self.mono { "Consolas" } else { "Segoe UI" });
             let font = CreateFontW(-(size * self.scale).round() as i32, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
             let previous = SelectObject(self.mask.dc, font);
             let mut extent: Size = zeroed();
@@ -319,7 +320,7 @@ impl Canvas {
         let len = chars.len() as i32 - 1;
         let (w, h, ink) = (self.w, self.h, themed(self.ink, self.light));
         unsafe {
-            let face = wide("Segoe UI");
+            let face = wide(if self.mono { "Consolas" } else { "Segoe UI" });
             let font = CreateFontW(-(size * s).round() as i32, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
             let mut previous = SelectObject(self.mask.dc, font);
             let mut extent: Size = zeroed();

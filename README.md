@@ -30,7 +30,8 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
   Click the battery card to show or hide when battery saver is on.
   Music shows the app that is really playing; click its progress bar to jump in the song.
 - **Create**: GitHub (needs the [`gh`](https://cli.github.com) tool, signed in) and Claude
-  (reads only session status and plan usage from Claude's files on your PC).
+  (reads only session status and plan usage from Claude's files on your PC, unless you switch
+  on its hooks, below).
 
 Anything you don't have installed simply shows as empty.
 
@@ -52,6 +53,30 @@ any program at all. What it can tell depends on the tool:
 Reports lapse after half an hour. Only program names, button names and these words are
 read, never conversations. Built-in names are guesses at each tool's usual program: correct one by
 adding a line with the same name.
+
+### Claude Code: what it is doing, and Allow or Deny
+
+Off until you switch it on:
+
+```powershell
+& "target\release\island.exe" --claude-hooks on | Out-Host
+```
+
+This adds six hooks to Claude Code's `settings.json` (a copy is kept beside it) that start this very
+`island.exe`; run it again if you move the program. `--claude-hooks off` takes them out. Then:
+
+- the bar says in a few words what Claude is doing;
+- when Claude asks for permission, opening the island shows the whole request. **Hold** Allow (1.2
+  seconds) or Deny (0.7). Claude's own question stays open too, and whichever is answered first counts.
+
+It is made so that nothing is answered by accident: the buttons work only once the request has been
+fully in view for a second; the press must begin on the button, come from a real mouse or touchpad
+(not from a program), and stay there; letting go, sliding off or a new request cancels it; there is
+no keyboard shortcut and no "always allow". A request that cannot be shown completely, a question
+or a plan has to be answered in Claude. Without an answer Claude asks as usual.
+
+With the hooks on, Claude Code hands the island the tools and commands it uses. They stay in memory,
+are never written down or sent anywhere, and conversations are still never read.
 
 ## Your settings
 

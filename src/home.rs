@@ -323,7 +323,7 @@ pub fn open(c: &mut Canvas, state: &State) {
     match state.preset {
         Preset::Balanced => {
             enter(c, state, base, 1);
-            music(c, state, 48.0, 84.0);
+            music(c, state, 48.0, music_height(Preset::Balanced));
             enter(c, state, base, 2);
             bible_card(c, state, 12.0, 142.0, 416.0, 66.0);
             rings(c, state, base, 3, 218.0, 72.0, &[claude_usage(state), cpu(state), battery(state)]);
@@ -337,14 +337,14 @@ pub fn open(c: &mut Canvas, state: &State) {
             enter(c, state, base, 3);
             bible_card(c, state, 224.0, FOCUS_Y, 204.0, FOCUS_H);
             enter(c, state, base, 4);
-            music(c, state, 242.0, 48.0);
+            music(c, state, 242.0, music_height(Preset::School));
         }
         Preset::Gaming => {
             enter(c, state, base, 1);
             graph(c, state, 48.0, 108.0);
             rings(c, state, base, 2, 166.0, 70.0, &[cpu(state), Ring::real("GPU", state.game.now.gpu), Ring::real("RAM", state.stats.ram)]);
             enter(c, state, base, 5);
-            music(c, state, 246.0, 46.0);
+            music(c, state, 246.0, music_height(Preset::Gaming));
             enter(c, state, base, 5);
             restart_popup(c, state);
         }
@@ -438,6 +438,39 @@ fn music_button_y(preset: Preset) -> Option<f32> {
     match preset { Preset::Balanced => Some(90.0), Preset::School => Some(266.0),Preset::Gaming => Some(269.0), Preset::Play | Preset::Create => None }
 }
 
+/// How tall this page's music card is.
+fn music_height(preset: Preset) -> f32 {
+    match preset {
+        Preset::Balanced => 84.0,
+        Preset::School => 48.0,
+        _ => 46.0,
+    }
+}
+
+/// The song's progress bar in a card this tall: where it starts and ends, and how far below the middle.
+fn progress_place(h: f32) -> (f32, f32, f32) {
+    (34.0 + (h - 20.0).min(60.0), 242.0, if h > 60.0 { 17.0 } else { 16.0 })
+}
+
+fn minutes(seconds: f64) -> String {
+    let s = seconds as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// A click on the progress bar: where in the song to go, if the app allows it.
+fn seek_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
+    let mid = music_button_y(state.preset)?;
+    let (left, right, down) = progress_place(music_height(state.preset));
+    if (y - mid - down).abs() > 6.0 || x < left - 3.0 || x > right + 3.0 {
+        return None;
+    }
+    let t = state.now.timeline.as_mut().filter(|t| t.can_seek)?;
+    let part = ((x - left) / (right - left)).clamp(0.0, 1.0) as f64;
+    let to = t.start + ((t.end - t.start) as f64 * part) as i64;
+    (t.position, t.updated) = (to, crate::media::ticks_now()); // shown at once
+    Some(Command::Seek(to))
+}
+
 fn music(c: &mut Canvas, state: &State, y: f32, h: f32) {
     c.tile(12.0, y, 416.0, h);
     let now = &state.now;
@@ -458,7 +491,25 @@ fn music(c: &mut Canvas, state: &State, y: f32, h: f32) {
     let x = 34.0 + art;
     let mid = y + h / 2.0;
     let room = 242.0 - x;
-    if now.has_media {
+    if let (true, Some(t)) = (now.has_media, &now.timeline) {
+        // title, artist, and how far into the song it is
+        let tall = h > 60.0;
+        let (left, right, down) = progress_place(h);
+        c.text_in(x, mid - if tall { 20.0 } else { 12.0 }, 14.0, 600, 1.0, room, &now.title);
+        c.text_in(x, mid + if tall { -2.0 } else { 4.0 }, 11.0, 400, 0.55, room, &now.artist);
+        let at = t.seconds(crate::media::ticks_now(), now.playing);
+        let hover = if t.can_seek { lit(state, left - 3.0, mid + down - 6.0, right - left + 6.0, 12.0) } else { 0.0 };
+        let (by, thick, filled) = (mid + down, 3.0 + hover, (right - left) * (at / t.length()).clamp(0.0, 1.0) as f32);
+        c.rect(left, by - thick / 2.0, right - left, thick, thick / 2.0, WHITE, 0.15);
+        c.rect(left, by - thick / 2.0, filled.max(thick), thick, thick / 2.0, accent, 0.95);
+        if hover > 0.0 {
+            c.circle(left + filled, by, 4.5, WHITE, 1.0);
+        }
+        if tall {
+            c.text(left, by + 13.0, 9.5, 400, 0.5, 0, &minutes(at));
+            c.text(right, by + 13.0, 9.5, 400, 0.5, 2, &minutes(t.length()));
+        }
+    } else if now.has_media {
         c.text_in(x, mid - 8.0, 14.0, 600, 1.0, room, &now.title);
         c.text_in(x, mid + 10.0, 11.0, 400, 0.55, room, &now.artist);
     } else {
@@ -1439,6 +1490,11 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
     if state.preset == Preset::School {
         if let Some(done) = school_click(state, x, y) {
             return Some(done);
+        }
+    }
+    if state.now.has_media {
+        if let Some(seek) = seek_click(state, x, y) {
+            return Some(seek);
         }
     }
     if let (true, Some(mid)) = (state.now.has_media, music_button_y(state.preset)) {

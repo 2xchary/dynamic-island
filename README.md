@@ -29,6 +29,7 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
 - **School**: what is due next in Canvas, and a 25-minute focus timer.
 - **Balanced**: music, rings, and a shortcut to the Life Bible app.
   Click the battery card to show or hide when battery saver is on.
+  Music shows the app that is really playing; click its progress bar to jump in the song.
 - **Create**: GitHub (needs the [`gh`](https://cli.github.com) tool, signed in) and Claude
   (reads only session status and plan usage from Claude's files on your PC).
 

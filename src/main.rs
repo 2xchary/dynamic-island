@@ -508,6 +508,7 @@ fn print_media(set_volume: Option<f32>) {
     match link.news() {
         Some(now) => {
             println!("media: {}", now.has_media);
+            println!("timeline: {:?} seconds {:?}", now.timeline, now.timeline.map(|t| t.seconds(media::ticks_now(), now.playing)));
             println!("app: {}", now.app);
             println!("title: {}", now.title);
             println!("artist: {}", now.artist);

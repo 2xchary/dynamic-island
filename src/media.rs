@@ -38,8 +38,42 @@ pub struct Art {
     pub pixels: Vec<u32>,
 }
 
+/// Where a song is, as its app last said it. Times are Windows ticks (ten million a second).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Timeline {
+    pub start: i64,
+    pub end: i64,
+    pub position: i64,
+    pub updated: i64, // when the app said so, counted from 1601
+    pub rate: f64,
+    pub can_seek: bool,
+}
+
+/// The time now, counted like `Timeline::updated`.
+pub fn ticks_now() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (since.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+}
+
+impl Timeline {
+    /// Seconds into the song at `now`. Apps only say where they are now and then, so while it plays
+    /// the time since then is added.
+    pub fn seconds(&self, now: i64, playing: bool) -> f64 {
+        let since = now.saturating_sub(self.updated);
+        // an app that never gives the time says 1601, and nothing can be added to that
+        let passed = if playing && (0..24 * 3600 * 10_000_000).contains(&since) { (since as f64 * self.rate) as i64 } else { 0 };
+        let at = self.position.saturating_add(passed).clamp(self.start, self.end);
+        (at - self.start) as f64 / 1e7
+    }
+
+    pub fn length(&self) -> f64 {
+        (self.end - self.start) as f64 / 1e7
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Now {
+    pub timeline: Option<Timeline>,
     pub has_media: bool,
     pub title: String,
     pub artist: String,
@@ -55,6 +89,7 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    Seek(i64),
     Volume(f32),
     VolumeBy(f32),
     Mute,
@@ -232,6 +267,7 @@ unsafe fn result_object(operation: Option<Com>) -> Option<Com> {
 struct Worker {
     api: Api,
     manager: Option<Com>,
+    session: Option<Com>, // the app shown, and so the one the buttons control
     devices: Option<Com>,
     volume: Option<Com>,
     meter: Option<Com>,
@@ -250,21 +286,41 @@ impl Worker {
         result_object(Com::take(result, out)?.get(6))
     }
 
-    unsafe fn session(&self) -> Option<Com> {
-        self.manager.as_ref()?.get(6) // None when no app is offering music
+    /// The app to show: one that is really playing, then the one shown before, then Windows' choice.
+    unsafe fn choose(&self) -> Option<Com> {
+        let manager = self.manager.as_ref()?;
+        let mut sessions: Vec<Com> = manager.get(6).into_iter().collect(); // Windows' choice first
+        if let Some(list) = manager.get(7) {
+            let at: unsafe extern "system" fn(Ptr, u32, *mut Ptr) -> i32 = slot(list.0, 6);
+            for i in 0..list.value::<u32>(7).unwrap_or(0).min(16) {
+                let mut out = null_mut();
+                let result = at(list.0, i, &mut out);
+                sessions.extend(Com::take(result, out));
+            }
+        }
+        // the one shown before goes first among those playing too, so two players never flip back and forth
+        let shown = |s: &Com| self.api.text(s, 6) == self.now.app;
+        let best = sessions
+            .iter()
+            .position(|s| playing(s) && shown(s))
+            .or_else(|| sessions.iter().position(|s| playing(s)))
+            .or_else(|| sessions.iter().position(|s| shown(s)));
+        (!sessions.is_empty()).then(|| sessions.swap_remove(best.unwrap_or(0)))
     }
 
     unsafe fn read_media(&mut self) {
         if self.manager.is_none() {
             self.manager = self.session_manager();
         }
-        let Some(session) = self.session() else {
+        self.session = self.choose();
+        let Some(session) = &self.session else {
             let keep = (self.now.volume, self.now.muted);
             self.now = Now { volume: keep.0, muted: keep.1, ..Now::default() };
             return;
         };
-        let app = self.api.text(&session, 6);
-        let playing = session.get(9).and_then(|info| info.value::<i32>(7)) == Some(4);
+        let app = self.api.text(session, 6);
+        let playing = playing(session);
+        let timeline = timeline(session);
         let Some(media) = result_object(session.get(7)) else { return };
         let title = self.api.text(&media, 6);
         let artist = self.api.text(&media, 9);
@@ -277,6 +333,7 @@ impl Worker {
         self.now.artist = artist;
         self.now.app = app;
         self.now.playing = playing;
+        self.now.timeline = timeline;
         if self.art_checks > 0 {
             self.art_checks -= 1;
             if let Some(art) = self.read_art(&media) {
@@ -375,8 +432,18 @@ impl Worker {
     }
 
     unsafe fn press(&self, index: usize) {
-        let Some(session) = self.session() else { return };
+        let Some(session) = &self.session else { return };
         if let Some(operation) = session.get(index) {
+            finish(&operation);
+        }
+    }
+
+    unsafe fn seek(&self, ticks: i64) {
+        let Some(session) = &self.session else { return };
+        let change: unsafe extern "system" fn(Ptr, i64, *mut Ptr) -> i32 = slot(session.0, 24);
+        let mut out = null_mut();
+        let result = change(session.0, ticks, &mut out);
+        if let Some(operation) = Com::take(result, out) {
             finish(&operation);
         }
     }
@@ -384,6 +451,21 @@ impl Worker {
     unsafe fn peak(&self) -> f32 {
         self.meter.as_ref().and_then(|m| m.value::<f32>(3)).unwrap_or(0.0)
     }
+}
+
+unsafe fn playing(session: &Com) -> bool {
+    session.get(9).and_then(|info| info.value::<i32>(7)) == Some(4)
+}
+
+/// None for anything without a length (radio, live video) or one that makes no sense.
+unsafe fn timeline(session: &Com) -> Option<Timeline> {
+    let times = session.get(8)?;
+    let info = session.get(9);
+    let can_seek = info.as_ref().and_then(|i| i.get(6)).and_then(|c| c.value::<u8>(20)) == Some(1);
+    // the speed is an optional value: an object holding a number, or nothing
+    let rate = info.and_then(|i| i.get(10)).and_then(|r| r.value::<f64>(6)).filter(|r| (0.1..=8.0).contains(r)).unwrap_or(1.0);
+    let t = Timeline { start: times.value(6)?, end: times.value(7)?, position: times.value(10)?, updated: times.value(11)?, rate, can_seek };
+    (t.start >= 0 && t.end > t.start && t.length() < 24.0 * 3600.0).then_some(t)
 }
 
 fn publish(shared: &Shared, now: &Now) {
@@ -397,7 +479,7 @@ fn publish(shared: &Shared, now: &Now) {
 unsafe fn work(shared: Arc<Shared>, commands: Receiver<Command>) {
     let Some(api) = Api::load() else { return };
     (api.initialize)(1);
-    let mut w = Worker { api, manager: None, devices: None, volume: None, meter: None, now: Now::default(), art_checks: 0 };
+    let mut w = Worker { api, manager: None, session: None, devices: None, volume: None, meter: None, now: Now::default(), art_checks: 0 };
     let mut next_look = Instant::now();
     loop {
         let open = shared.open.load(Ordering::Relaxed);
@@ -426,6 +508,11 @@ unsafe fn work(shared: Arc<Shared>, commands: Receiver<Command>) {
                         }
                     }
                     Command::Mute => w.set_mute(!w.now.muted),
+                    Command::Seek(ticks) => {
+                        w.seek(ticks);
+                        sleep(Duration::from_millis(200));
+                        next_look = Instant::now();
+                    }
                     Command::Toggle | Command::Next | Command::Previous => {
                         w.press(match command { Command::Next => 16, Command::Previous => 17, _ => 20 });
                         sleep(Duration::from_millis(200)); // give the music app a moment

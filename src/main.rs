@@ -1,0 +1,693 @@
+// The island: a small frosted bar at the top centre that opens into a card home
+// when the mouse rests on it. The × on the open island quits.
+// While a maximized window is in front, the bar is smaller and sits against the top edge,
+// unless Claude needs you.
+//
+// Scroll over the open island to change the volume.
+//
+// Options (for testing):
+//   --media-print      print what it can read about music and volume, then quit
+//   --set-volume 0.5   set the volume, print, then quit
+//   --system-print N   print processor, memory and battery N times, then quit
+//   --claude-print     print what Claude is doing, then quit
+//   --usage-print      print the Claude plan usage it can read, then quit
+//   --claude WORD      pretend: working, done, needs or closed
+//   --picture FILE     draw one picture to a .bmp file without showing anything
+//                      (add --open for the open home)
+//   --game-print N     print the graphics load and Omen mode N times, then quit
+//   --screen-print N   print Windows' full-screen answer once a second, N times, then quit
+//   --seconds N        a test run that quits after N seconds (without it: stays on, one copy only)
+//   --emu-print        print the the emulator drive and the controllers it finds, then quit
+//   --uptime-hours N   pretend Windows has been on this long
+//   --preset NAME      gaming, play, school, balanced or create
+//   --ics FILE         with --picture: read Canvas items from this calendar file instead
+//   --open             stay open
+//   --demo             pretend the mouse rests on it from 1s to 4s (the real mouse is not moved)
+#![windows_subsystem = "windows"]
+
+mod bible;
+mod calendar;
+mod canvas;
+mod claude;
+mod emu;
+mod game;
+mod github;
+mod home;
+mod startup;
+mod media;
+mod screen;
+mod system;
+mod usage;
+mod win;
+
+use canvas::Canvas;
+use home::{Preset, State, OPEN, PILL, TUCKED, TUCKED_FOCUS};
+use media::{Command, Link};
+use std::cell::RefCell;
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use win::*;
+
+const OPEN_AFTER: f32 = 0.5; // seconds the mouse must rest on the pill
+const CLOSE_AFTER: f32 = 0.4; // seconds after the mouse leaves
+const GROW_TIME: f32 = 0.34;
+const TUCK_TIME: f32 = 0.26;
+/// How far past full size the spring carries the open island (as a share of the growth).
+const OVERSHOOT: f32 = 0.06;
+
+struct App {
+    state: State,
+    canvas: Canvas,
+    scale: f32,
+    progress: f32, // 0 = pill, 1 = fully open
+    opening: bool,
+    inside_since: Option<Instant>,
+    outside_since: Option<Instant>,
+    last_tick: Instant,
+    last_draw: Instant,
+    started: Instant,
+    shown_clock: String,
+    quit_after: f32,
+    stay_open: bool,
+    demo: bool,
+    claude: claude::Watch,
+    pretend_claude: Option<claude::Status>,
+    media: Link,
+    hidden: bool, // out of the way while something fills the screen
+    looked_at: Option<Instant>,
+    github: github::Shared,
+    calendar: calendar::Shared,
+    shown_focus: u64,
+    tucked: bool, // should be smaller, against the top edge
+    tuck: f32,    // 0 = full bar, 1 = tucked; moves towards `tucked`
+    tucked_width: f32, // wider while the focus timer shows; moves towards its goal
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Runs something on the app unless it is already busy.
+fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+impl App {
+    /// `tuck` with a gentle start and stop.
+    fn eased_tuck(&self) -> f32 {
+        self.tuck * self.tuck * (3.0 - 2.0 * self.tuck)
+    }
+
+    /// The size of the bar when it is not open.
+    fn closed(&self) -> (f32, f32) {
+        let e = self.eased_tuck();
+        (PILL.0 + (self.tucked_width - PILL.0) * e, PILL.1 + (TUCKED.1 - PILL.1) * e)
+    }
+
+    fn tucked_width_goal(&self) -> f32 {
+        if self.state.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }
+    }
+
+    /// Whether the bar is still on its way between the two shapes.
+    fn tucking(&self) -> bool {
+        self.tuck != if self.tucked { 1.0 } else { 0.0 } || self.tucked_width != self.tucked_width_goal()
+    }
+
+    /// How far below the top of the screen the window sits, in pixels.
+    fn top(&self) -> i32 {
+        let share = 1.0 - self.eased_tuck() * (1.0 - self.progress);
+        (8.0 * self.scale * share).round() as i32
+    }
+
+    fn size(&self) -> (i32, i32) {
+        let t = self.progress;
+        let e = if self.opening {
+            // a spring: shoots a little past full size and settles back
+            let u = t - 1.0;
+            1.0 + 2.1 * u * u * u + 1.1 * u * u
+        } else {
+            1.0 - (1.0 - t).powi(3) // closing: fast start, gentle stop
+        };
+        let from = self.closed();
+        let w = from.0 + (OPEN.0 - from.0) * e;
+        let h = from.1 + (OPEN.1 - from.1) * e;
+        // an even width keeps the centre still while the size changes
+        ((w * self.scale / 2.0).round() as i32 * 2, (h * self.scale).round() as i32)
+    }
+
+    /// The big drawing surface only exists while the island is open, to keep memory low.
+    fn fit_canvas(&mut self) {
+        // closed, it stays the full bar's size, so nothing is remade while tucking
+        let base = if self.progress > 0.0 { (OPEN.0 + (OPEN.0 - TUCKED.0) * OVERSHOOT, OPEN.1 + (OPEN.1 - TUCKED.1) * OVERSHOOT) } else { PILL };
+        let (w, h) = ((base.0 * self.scale).round() as i32, (base.1 * self.scale).round() as i32);
+        if (self.canvas.w, self.canvas.h) != (w, h) {
+            self.canvas = Canvas::new(w, h, self.scale);
+        }
+    }
+
+    fn draw(&mut self) {
+        self.fit_canvas();
+        let (width, height) = (self.size().0 as f32 / self.scale, self.size().1 as f32 / self.scale);
+        let p = self.progress;
+        self.state.t = self.started.elapsed().as_secs_f32();
+        let (tuck, from) = (self.eased_tuck(), self.closed());
+        let c = &mut self.canvas;
+        c.light = self.state.light;
+        c.clear(veil(c.light));
+        glass_rim(c, width, height);
+        // the pill's words fade out first, then the cards fade in
+        c.fade = (1.0 - p * 2.5).clamp(0.0, 1.0);
+        c.shift_x = if p > 0.0 { (width - from.0) / 2.0 } else { 0.0 };
+        home::pill(c, &self.state, tuck);
+        c.fade = ((p - 0.35) / 0.65).clamp(0.0, 1.0);
+        c.shift_x = (width - OPEN.0) / 2.0;
+        if c.fade > 0.0 {
+            home::open(c, &self.state);
+        }
+        self.shown_clock = home::clock();
+        self.last_draw = Instant::now();
+    }
+
+    /// About once a second: hide for full-screen apps, games and presentations.
+    /// Returns Some(hide) when that changes.
+    fn look_for_full_screen(&mut self) -> Option<bool> {
+        if self.looked_at.is_some_and(|t| t.elapsed().as_secs_f32() < 0.9) {
+            return None;
+        }
+        self.looked_at = Some(Instant::now());
+        let hide = matches!(screen_state(), 2..=4);
+        if hide == self.hidden {
+            return None;
+        }
+        self.hidden = hide;
+        // closed again, which also frees the large drawing surface
+        (self.progress, self.opening, self.inside_since, self.outside_since) = (0.0, false, None, None);
+        self.media.set_open(false);
+        self.state.game.update(false);
+        self.last_tick = Instant::now();
+        self.draw();
+        println!("{:.2}s {}", self.started.elapsed().as_secs_f32(), if hide { "hidden (full screen)" } else { "back" });
+        Some(hide)
+    }
+
+    /// Moves time forward. Returns true if the picture changed.
+    fn tick(&mut self, mouse_inside: bool, at: (i32, i32)) -> bool {
+        let now = Instant::now();
+        let passed = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+
+        let age = self.started.elapsed().as_secs_f32();
+        let inside = self.stay_open || if self.demo { (1.0..4.0).contains(&age) } else { mouse_inside };
+        if inside {
+            self.outside_since = None;
+            let since = *self.inside_since.get_or_insert(now);
+            if !self.opening && (self.progress > 0.0 || self.stay_open || since.elapsed().as_secs_f32() >= OPEN_AFTER) {
+                self.opening = true;
+                if self.progress == 0.0 {
+                    // the cards begin to rise in just as the island has grown enough to hold them
+                    (self.state.intro, self.state.from) = (-0.12, self.state.preset);
+                }
+                println!("{age:.2}s opening");
+            }
+        } else {
+            self.inside_since = None;
+            let since = *self.outside_since.get_or_insert(now);
+            if self.opening && since.elapsed().as_secs_f32() >= CLOSE_AFTER {
+                self.opening = false;
+                println!("{age:.2}s closing");
+            }
+        }
+
+        let target = if self.opening { 1.0 } else { 0.0 };
+        let mut changed = false;
+        self.state.intro += passed.min(0.05);
+        // where the mouse is on the open home, so what it rests on can light up
+        let hover = (self.progress == 1.0 && mouse_inside && !self.demo).then(|| {
+            let width = self.size().0 as f32 / self.scale;
+            (at.0 as f32 / self.scale - (width - OPEN.0) / 2.0, at.1 as f32 / self.scale)
+        });
+        if hover != self.state.hover {
+            self.state.hover = hover;
+            changed = true;
+        }
+        if self.progress > 0.0 && self.state.settling() {
+            changed = true; // cards still moving in
+        }
+        if self.progress != target {
+            let step = passed.min(0.05) / GROW_TIME;
+            self.progress = if self.opening { (self.progress + step).min(1.0) } else { (self.progress - step).max(0.0) };
+            changed = true;
+            if self.progress == target {
+                println!("{age:.2}s {}", if self.opening { "open" } else { "closed" });
+            }
+        }
+        // read once a second even while closed, so the graph is already filled on opening
+        if self.state.stats.update() && self.progress > 0.0 {
+            changed = true;
+        }
+        if self.state.usage.update() && self.progress > 0.0 {
+            changed = true;
+        }
+        // graphics and Omen mode: from fully open on the Gaming page until closed or switched
+        let game = self.state.preset == Preset::Gaming && (self.progress == 1.0 || (self.progress > 0.0 && self.state.game.running()));
+        if self.state.game.update(game) {
+            changed = true;
+        }
+        // the the emulator drive and the controllers: only while the Play page is open
+        if self.state.emu.update(self.state.preset == Preset::Play && self.progress > 0.0) {
+            changed = true;
+        }
+        self.claude.update();
+        let status = self.pretend_claude.unwrap_or(self.claude.status);
+        if status != self.state.claude {
+            println!("{age:.2}s claude {status:?}");
+            self.state.claude = status;
+            changed = true;
+        }
+        // only changes while closed, so an open island never jumps
+        if self.progress == 0.0 {
+            let tucked = !self.stay_open && status != claude::Status::NeedsYou && maximized_in_front();
+            if tucked != self.tucked {
+                println!("{age:.2}s {}", if tucked { "tucked" } else { "untucked" });
+                self.tucked = tucked;
+                changed = true;
+            }
+        }
+        if self.tucking() {
+            // the short cap stops a jump on the first step after resting
+            let step = passed.min(0.017) / TUCK_TIME;
+            let goal = if self.tucked { 1.0 } else { 0.0 };
+            self.tuck += (goal - self.tuck).clamp(-step, step);
+            let width = self.tucked_width_goal();
+            let reach = step * (TUCKED_FOCUS - TUCKED.0);
+            self.tucked_width += (width - self.tucked_width).clamp(-reach, reach);
+            changed = true;
+        }
+        if self.claude.counts != self.state.sessions {
+            self.state.sessions = self.claude.counts;
+            changed = self.progress > 0.0 || changed;
+        }
+        // the "needs you" glow breathes, about 20 pictures a second
+        if status == claude::Status::NeedsYou && self.last_draw.elapsed().as_secs_f32() >= 0.05 {
+            changed = true;
+        }
+        if let Ok(feed) = self.github.try_lock() {
+            if feed.round != self.state.github.round {
+                self.state.github = feed.clone();
+                changed = self.progress > 0.0 || changed;
+            }
+        }
+        if let Ok(agenda) = self.calendar.try_lock() {
+            if agenda.round != self.state.agenda.round {
+                self.state.agenda = agenda.clone();
+                changed = self.progress > 0.0 || changed;
+            }
+        }
+        // the focus timer: each second while open, each minute on the small bar
+        let focus = self.state.focus_tick(self.progress > 0.0);
+        if focus != self.shown_focus {
+            self.shown_focus = focus;
+            changed = true;
+        }
+        // the logo turns while Claude works, on the small bar too (about 8 pictures a second)
+        if status == claude::Status::Working && self.last_draw.elapsed().as_secs_f32() >= 0.11 {
+            changed = true;
+        }
+        if changed {
+            self.state.spin = age;
+        }
+        self.media.set_open(self.progress > 0.0 || self.opening);
+        if let Some(now) = self.media.news() {
+            self.state.now = now;
+            changed = true;
+        }
+        if self.progress == 1.0 && self.state.now.playing && self.last_draw.elapsed().as_secs_f32() >= 0.066 {
+            // about 15 pictures a second while something moves
+            self.state.beat = age;
+            self.state.level = self.media.peak().max(self.state.level * 0.7);
+            changed = true;
+        }
+        changed || self.shown_clock != home::clock()
+    }
+}
+
+/// The smoked tint over the blur: dark enough for white text on a white page, light enough
+/// that what is behind still shows through. (grey, strength)
+/// In the light theme it is a milky white instead, with dark text.
+fn veil(light: bool) -> (f32, f32) {
+    if light { (0.97, 0.62) } else { (0.09, 0.6) }
+}
+
+
+/// The window's edge: a thin bright line, stronger along the top, like light on a pane of glass.
+fn glass_rim(c: &mut Canvas, width: f32, height: f32) {
+    (c.fade, c.shift_x, c.shift_y) = (1.0, 0.0, 0.0);
+    let r = (height / 2.0).min(10.0);
+    c.outline(0.0, 0.0, width, height, r, canvas::WHITE, 0.16);
+    c.rect(r, 0.0, width - r * 2.0, 1.0, 0.5, canvas::WHITE, 0.16);
+}
+
+/// Puts the window at the top centre with the current size and repaints it.
+unsafe fn show(hwnd: Handle, w: i32, h: i32, y: i32) {
+    let x = (GetSystemMetrics(0) - w) / 2;
+    SetWindowPos(hwnd, -1, x, y, w, h, 0x0050); // on top, without taking focus
+    InvalidateRect(hwnd, null(), 0);
+    UpdateWindow(hwnd);
+}
+
+/// Whether the mouse is over the island, and where inside the window (in pixels).
+unsafe fn mouse_is_over(hwnd: Handle) -> (bool, (i32, i32)) {
+    let mut p: Point = zeroed();
+    let mut r: Rect = zeroed();
+    GetCursorPos(&mut p);
+    GetWindowRect(hwnd, &mut r);
+    (p.x >= r.l && p.x < r.r && p.y >= 0 && p.y < r.b, (p.x - r.l, p.y - r.t)) // the gap above counts too
+}
+
+unsafe fn on_timer(hwnd: Handle) {
+    // ShowWindow calls back into window_proc, so it runs after the app is let go
+    if let Some((hide, (w, h), y)) = with_app(|app| app.look_for_full_screen().map(|hide| (hide, app.size(), app.top()))).flatten() {
+        if hide {
+            ShowWindow(hwnd, 0);
+        } else {
+            ShowWindow(hwnd, 4); // without taking focus
+            show(hwnd, w, h, y);
+        }
+    }
+    if with_app(|app| app.hidden && app.started.elapsed().as_secs_f32() < app.quit_after) == Some(true) {
+        SetTimer(hwnd, 1, 1000, null()); // nothing to draw: just look again in a second
+        return;
+    }
+    let (inside, at) = mouse_is_over(hwnd);
+    let update = with_app(|app| {
+        if app.started.elapsed().as_secs_f32() >= app.quit_after {
+            return Err(());
+        }
+        let changed = app.tick(inside, at);
+        if changed {
+            app.draw();
+        }
+        // tick quickly while something is happening, slowly while resting
+        let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking();
+        let needs_you = app.state.claude == claude::Status::NeedsYou;
+        Ok((changed, busy, needs_you, app.size(), app.top()))
+    });
+    match update {
+        Some(Err(())) => {
+            DestroyWindow(hwnd);
+        }
+        Some(Ok((changed, busy, needs_you, (w, h), y))) => {
+            SetTimer(hwnd, 1, if busy { 10 } else if needs_you { 50 } else { 100 }, null());
+            if changed {
+                show(hwnd, w, h, y);
+            }
+        }
+        None => {}
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: Handle, message: u32, wparam: usize, lparam: isize) -> isize {
+    match message {
+        0x000F => { // paint
+            let mut paint: Paint = zeroed();
+            let dc = BeginPaint(hwnd, &mut paint);
+            with_app(|app| {
+                let (w, h) = app.size();
+                BitBlt(dc, 0, 0, w, h, app.canvas.dc(), 0, 0, 0x00CC_0020);
+            });
+            EndPaint(hwnd, &paint);
+            0
+        }
+        0x0014 => 1, // no background wipe
+        0x0021 => 3, // clicking never takes focus
+        0x0113 => { on_timer(hwnd); 0 }
+        0x0202 => { // left click
+            let (px, py) = ((lparam & 0xFFFF) as i16 as f32, ((lparam >> 16) & 0xFFFF) as i16 as f32);
+            let changed = with_app(|app| {
+                if app.progress != 1.0 {
+                    return false;
+                }
+                let Some(command) = home::click(&mut app.state, px / app.scale, py / app.scale) else { return false };
+                println!("clicked at {:.0},{:.0}", px / app.scale, py / app.scale);
+                app.media.send(command);
+                app.draw();
+                true
+            });
+            if with_app(|app| app.state.quit) == Some(true) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if changed == Some(true) {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        0x020A => { // mouse wheel: volume, 2% a notch
+            let notches = ((wparam >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            with_app(|app| {
+                if app.progress == 1.0 {
+                    app.media.send(Command::VolumeBy(notches * 0.02));
+                }
+            });
+            0
+        }
+        0x0002 => { PostQuitMessage(0); 0 }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+fn print_system(times: u32) {
+    let mut stats = system::Stats::default();
+    stats.update();
+    for _ in 0..times {
+        std::thread::sleep(std::time::Duration::from_millis(1010));
+        stats.update();
+        let percent = |v: Option<f32>| v.map_or(-1, |v| (v * 100.0).round() as i32);
+        let battery = stats.battery.map_or("none".into(), |b| format!("{}% plugged={} charging={}", b.percent, b.plugged, b.charging));
+        println!("cpu {}  ram {}  battery {battery}  up {} min", percent(stats.cpu), percent(stats.ram), stats.uptime);
+    }
+}
+
+fn print_game(times: u32) {
+    let mut game = game::Game::default();
+    let started = Instant::now();
+    for _ in 0..times {
+        game.update(true);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if game.update(true) {
+            let r = game.now;
+            let gpu = r.gpu.map_or(-1, |v| (v * 100.0).round() as i32);
+            let mode = r.mode.map_or("none".into(), |(name, minutes)| format!("{name}, noted {minutes} min ago"));
+            println!("{:.2}s  gpu {gpu}  omen {mode}", started.elapsed().as_secs_f32());
+        }
+    }
+}
+
+fn print_media(set_volume: Option<f32>) {
+    let mut link = Link::start();
+    link.set_open(true);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if let Some(level) = set_volume {
+        link.send(Command::Volume(level));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let mut loudest = 0.0f32;
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        loudest = loudest.max(link.peak());
+    }
+    match link.news() {
+        Some(now) => {
+            println!("media: {}", now.has_media);
+            println!("app: {}", now.app);
+            println!("title: {}", now.title);
+            println!("artist: {}", now.artist);
+            println!("playing: {}", now.playing);
+            println!("art: {}", now.art.map_or("none".into(), |a| format!("{}x{}", a.w, a.h)));
+            println!("volume: {:?} muted: {}", now.volume, now.muted);
+            println!("loudest in 1.4s: {loudest:.3}");
+        }
+        None => println!("nothing could be read"),
+    }
+}
+
+fn pretend(word: String) -> claude::Status {
+    match word.as_str() {
+        "working" => claude::Status::Working,
+        "needs" => claude::Status::NeedsYou,
+        "closed" => claude::Status::Closed,
+        _ => claude::Status::Done,
+    }
+}
+
+/// The uptime to pretend (--uptime-hours), in minutes.
+fn pretend_uptime() -> Option<u64> {
+    let hours: f32 = std::env::args().skip_while(|a| a != "--uptime-hours").nth(1)?.parse().ok()?;
+    Some((hours * 60.0) as u64)
+}
+
+fn save_picture(file: &str, preset: Preset, open: bool, status: claude::Status, ics: Option<String>) {
+    let mut state = State::new(preset);
+    state.claude = status;
+    state.stats.pretend_uptime = pretend_uptime();
+    let mut watch = claude::Watch::default();
+    watch.update();
+    state.sessions = watch.counts;
+    if open && preset == Preset::Create {
+        state.github = github::fetch();
+    }
+    if open && preset == Preset::School {
+        state.agenda = match ics {
+            Some(path) => calendar::from_text(&std::fs::read_to_string(path).unwrap_or_default()),
+            None => calendar::fetch(),
+        };
+    }
+    state.usage.update();
+    let mut link = Link::start();
+    link.set_open(true);
+    for _ in 0..if open { 20 } else { 2 } {
+        state.stats.update();
+        state.game.update(open && preset == Preset::Gaming);
+        state.emu.update(open && preset == Preset::Play);
+        std::thread::sleep(std::time::Duration::from_millis(1010));
+    }
+    if let Some(now) = link.news() {
+        state.now = now;
+    }
+    unsafe { SetProcessDpiAwarenessContext(-4) };
+    let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let size = if open { OPEN } else { PILL };
+    let mut c = Canvas::new((size.0 * scale).round() as i32, (size.1 * scale).round() as i32, scale);
+    c.light = if std::env::args().any(|a| a == "--dark") { false } else if std::env::args().any(|a| a == "--light") { true } else { state.light };
+    c.clear(veil(c.light));
+    if open { home::open(&mut c, &state) } else { home::pill(&mut c, &state, 0.0) }
+    if let Err(problem) = c.save(file, (40, 40, 42)) {
+        println!("could not save: {problem}");
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(security: *const u8, owned: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
+}
+
+/// True if a normal island is already running. The mutex is held until this one quits.
+fn already_running() -> bool {
+    let name: Vec<u16> = "Local\\dynamic-island".encode_utf16().chain([0]).collect();
+    unsafe {
+        CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() == 183 // already exists
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    if let Some(times) = value("--system-print").and_then(|s| s.parse().ok()) {
+        return print_system(times);
+    }
+    if flag("--game-feed") {
+        return game::feed(); // the Gaming page's helper, started by the island itself
+    }
+    if let Some(times) = value("--game-print").and_then(|s| s.parse().ok()) {
+        return print_game(times);
+    }
+    if let Some(times) = value("--screen-print").and_then(|s| s.parse::<u32>().ok()) {
+        for _ in 0..times {
+            println!("screen state {}", screen_state());
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        return;
+    }
+    if flag("--emu-print") {
+        return emu::print();
+    }
+    if flag("--claude-print") {
+        return println!("claude: {:?} (sessions say {:?}; Claude window shows {:?} replies being written)", claude::read(), claude::words(), screen::look_now());
+    }
+    if flag("--usage-print") {
+        return match usage::read() {
+            Some(r) => println!("5 hours {:?}  week {:?}  {} min old", r.five_hours, r.week, r.minutes_old),
+            None => println!("no usage data"),
+        };
+    }
+    let set_volume = value("--set-volume").and_then(|s| s.parse::<f32>().ok());
+    if flag("--media-print") || set_volume.is_some() {
+        return print_media(set_volume);
+    }
+    let preset = match value("--preset").as_deref() {
+        Some("gaming") => Preset::Gaming,
+        Some("play") => Preset::Play,
+        Some("school") => Preset::School,
+        Some("create") => Preset::Create,
+        _ => Preset::Balanced,
+    };
+
+    if let Some(file) = value("--picture") {
+        let status = value("--claude").map_or_else(claude::read, pretend);
+        return save_picture(&file, preset, flag("--open"), status, value("--ics"));
+    }
+    if value("--seconds").is_none() && already_running() {
+        return;
+    }
+    if value("--seconds").is_none() {
+        startup::register();
+    }
+
+    unsafe {
+        SetProcessDpiAwarenessContext(-4); // sharp at any screen scaling
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let canvas = Canvas::new((PILL.0 * scale).round() as i32, (PILL.1 * scale).round() as i32, scale);
+        let mut app = App {
+            state: State::new(preset),
+            github: github::start(),
+            calendar: calendar::start(),
+            shown_focus: 0,
+            tucked: false,
+            tuck: 0.0,
+            tucked_width: TUCKED.0,
+            canvas,
+            scale,
+            progress: 0.0,
+            opening: false,
+            inside_since: None,
+            outside_since: None,
+            last_tick: Instant::now(),
+            last_draw: Instant::now(),
+            started: Instant::now(),
+            shown_clock: String::new(),
+            quit_after: value("--seconds").and_then(|s| s.parse().ok()).unwrap_or(f32::INFINITY),
+            stay_open: flag("--open"),
+            demo: flag("--demo"),
+            media: Link::start(),
+            hidden: false,
+            looked_at: None,
+            claude: Default::default(),
+            pretend_claude: value("--claude").map(pretend),
+        };
+        app.state.stats.pretend_uptime = pretend_uptime();
+        app.draw();
+        let ((w, h), y) = (app.size(), app.top());
+        APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+        let name = wide("Island");
+        let instance = GetModuleHandleW(null());
+        let class = WndClass { proc_: window_proc, instance, cursor: LoadCursorW(0, 32512), name: name.as_ptr(), style: 0, cls_extra: 0, wnd_extra: 0, icon: 0, background: 0, menu: null() };
+        RegisterClassW(&class);
+        // topmost, no taskbar button, never activates
+        let hwnd = CreateWindowExW(0x0800_0088, name.as_ptr(), name.as_ptr(), 0x8000_0000, 0, 0, w, h, 0, 0, instance, null_mut());
+        assert!(hwnd != 0);
+        round_corners(hwnd);
+        frost(hwnd);
+        show(hwnd, w, h, y);
+        SetTimer(hwnd, 1, 100, null());
+
+        let mut msg: Msg = zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}

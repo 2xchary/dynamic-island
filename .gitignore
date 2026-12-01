@@ -1,0 +1,11 @@
+/target/
+# screenshots and logs show personal music, calendar and usage
+/shots/
+*.bmp
+*.png
+*.log
+# personal settings live in Documents\Island; never keep a copy here
+*.txt
+*.ics
+.env*
+.claude/

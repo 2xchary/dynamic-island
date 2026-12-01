@@ -13,12 +13,13 @@
 //   --usage-print      print the Claude plan usage it can read, then quit
 //   --claude WORD      pretend: working, done, needs or closed
 //   --picture FILE     draw one picture to a .bmp file without showing anything
-//                      (add --open for the open home)
+//                      (add --open for the open home; or --tucked, --focus, --announce for the bar)
 //   --game-print N     print the graphics load and Omen mode N times, then quit
 //   --screen-print N   print Windows' full-screen answer once a second, N times, then quit
 //   --seconds N        a test run that quits after N seconds (without it: stays on, one copy only)
 //   --emu-print        print the the emulator drive and the controllers it finds, then quit
 //   --uptime-hours N   pretend Windows has been on this long
+//   --saver            pretend battery saver is on
 //   --preset NAME      gaming, play, school, balanced or create
 //   --ics FILE         with --picture: read Canvas items from this calendar file instead
 //   --open             stay open
@@ -79,6 +80,7 @@ struct App {
     github: github::Shared,
     calendar: calendar::Shared,
     shown_focus: u64,
+    shown_saver: (bool, bool),
     tucked: bool, // should be smaller, against the top edge
     tuck: f32,    // 0 = full bar, 1 = tucked; moves towards `tucked`
     tucked_width: f32, // wider while the focus timer shows; moves towards its goal
@@ -310,6 +312,12 @@ impl App {
             self.shown_focus = focus;
             changed = true;
         }
+        // battery saver: also shown on the small bar, and announced for a few seconds
+        let saver = self.state.saver_tick();
+        if saver != self.shown_saver {
+            self.shown_saver = saver;
+            changed = true;
+        }
         // the logo turns while Claude works, on the small bar too (about 8 pictures a second)
         if status == claude::Status::Working && self.last_draw.elapsed().as_secs_f32() >= 0.11 {
             changed = true;
@@ -465,7 +473,7 @@ fn print_system(times: u32) {
         stats.update();
         let percent = |v: Option<f32>| v.map_or(-1, |v| (v * 100.0).round() as i32);
         let battery = stats.battery.map_or("none".into(), |b| format!("{}% plugged={} charging={}", b.percent, b.plugged, b.charging));
-        println!("cpu {}  ram {}  battery {battery}  up {} min", percent(stats.cpu), percent(stats.ram), stats.uptime);
+        println!("cpu {}  ram {}  battery {battery}  saver={} (heard {:?})  up {} min", percent(stats.cpu), percent(stats.ram), stats.saver, system::saver_heard(), stats.uptime);
     }
 }
 
@@ -527,10 +535,15 @@ fn pretend_uptime() -> Option<u64> {
     Some((hours * 60.0) as u64)
 }
 
+fn pretend_saver() -> bool {
+    std::env::args().any(|a| a == "--saver")
+}
+
 fn save_picture(file: &str, preset: Preset, open: bool, status: claude::Status, ics: Option<String>) {
     let mut state = State::new(preset);
     state.claude = status;
     state.stats.pretend_uptime = pretend_uptime();
+    state.stats.pretend_saver = pretend_saver();
     let mut watch = claude::Watch::default();
     watch.update();
     state.sessions = watch.counts;
@@ -557,11 +570,20 @@ fn save_picture(file: &str, preset: Preset, open: bool, status: claude::Status, 
     }
     unsafe { SetProcessDpiAwarenessContext(-4) };
     let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
-    let size = if open { OPEN } else { PILL };
+    let has = |name: &str| std::env::args().any(|a| a == name);
+    if has("--focus") {
+        state.focus = Some(Instant::now() + std::time::Duration::from_secs(25 * 60));
+    }
+    if has("--announce") {
+        state.saver_tick();
+    }
+    let tuck = if has("--tucked") { 1.0 } else { 0.0 };
+    let small = if tuck > 0.0 { (if state.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }, TUCKED.1) } else { PILL };
+    let size = if open { OPEN } else { small };
     let mut c = Canvas::new((size.0 * scale).round() as i32, (size.1 * scale).round() as i32, scale);
     c.light = if std::env::args().any(|a| a == "--dark") { false } else if std::env::args().any(|a| a == "--light") { true } else { state.light };
     c.clear(veil(c.light));
-    if open { home::open(&mut c, &state) } else { home::pill(&mut c, &state, 0.0) }
+    if open { home::open(&mut c, &state) } else { home::pill(&mut c, &state, tuck) }
     if let Err(problem) = c.save(file, (40, 40, 42)) {
         println!("could not save: {problem}");
     }
@@ -646,6 +668,7 @@ fn main() {
             github: github::start(),
             calendar: calendar::start(),
             shown_focus: 0,
+            shown_saver: (false, false),
             tucked: false,
             tuck: 0.0,
             tucked_width: TUCKED.0,
@@ -669,6 +692,7 @@ fn main() {
             pretend_claude: value("--claude").map(pretend),
         };
         app.state.stats.pretend_uptime = pretend_uptime();
+        app.state.stats.pretend_saver = pretend_saver();
         app.draw();
         let ((w, h), y) = (app.size(), app.top());
         APP.with(|cell| *cell.borrow_mut() = Some(app));

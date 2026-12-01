@@ -5,7 +5,7 @@
 //
 // Glass is white at different strengths. Colour is kept for meaning: each page's own accent
 // (its chip, rings, graph and equalizer), Claude's orange, green for done or passing,
-// yellow for "needs you" or getting low, red for failing or nearly out, grey for sample data.
+// lime for battery saver, yellow for "needs you" or getting low, red for failing or nearly out, grey for sample data.
 //
 // Motion: cards rise and fade in one after another when the island opens or the page changes,
 // rings sweep up to their values while the numbers count up, the page chip slides to its page,
@@ -38,6 +38,7 @@ const YELLOW: Rgb = (0xFF, 0xC2, 0x4A); // needs you, getting low
 const RED: Rgb = (0xFF, 0x6B, 0x6B); // failing, nearly out
 const GREY: Rgb = (0x9C, 0x97, 0xA8); // sample data, drafts
 const CORAL: Rgb = (0xFF, 0x8F, 0x7A); // muted
+const LIME: Rgb = (0xC6, 0xE8, 0x4F); // battery saver
 const BUTTON_Y: f32 = 314.0;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +86,8 @@ pub struct State {
     pub quit: bool,                // the close button was pressed
     pub restart_after: u64,          // minutes of uptime before it suggests a restart
     pub snoozed: Option<Instant>,    // when the restart popup was last put off
+    pub show_saver: bool,            // say when battery saver is on (remembered in Documents\Island\battery-saver.txt)
+    pub saver_since: Option<Instant>, // when battery saver was seen turning on
     pub light: bool,               // light theme (remembered in Documents\Island\theme.txt)
 }
 
@@ -113,6 +116,8 @@ impl State {
             quit: false,
             restart_after: restart_after(),
             snoozed: None,
+            show_saver: saver::shown(),
+            saver_since: None,
             light: theme::light(),
         }
     }
@@ -142,6 +147,23 @@ impl State {
     /// Whether the laptop has been on long enough that a restart before gaming is worth it.
     pub fn restart_due(&self) -> bool {
         self.stats.uptime >= self.restart_after && self.snoozed.is_none_or(|t| t.elapsed() >= SNOOZE_FOR)
+    }
+    /// Whether to say that battery saver is on.
+    pub fn saver_showing(&self) -> bool {
+        self.show_saver && self.stats.saver
+    }
+    /// Notes battery saver turning on or off. The answer changes whenever the picture of it should:
+    /// (it shows, it is being announced).
+    pub fn saver_tick(&mut self) -> (bool, bool) {
+        if !self.saver_showing() {
+            self.saver_since = None;
+        } else if self.saver_since.is_none() {
+            self.saver_since = Some(Instant::now());
+        }
+        (self.saver_showing(), self.saver_announcing())
+    }
+    fn saver_announcing(&self) -> bool {
+        self.saver_showing() && self.saver_since.is_some_and(|t| t.elapsed() < SAVER_ANNOUNCED_FOR)
     }
     /// Whether the small bar has something to say about the focus timer.
     pub fn focus_showing(&self) -> bool {
@@ -228,11 +250,16 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     let (dot, words) = (mix(99.0, 90.0), mix(112.0, 98.0));
     let left = state.focus_left().map(|left| (left / 60.0).ceil() as u32);
     let now = &state.now;
+    let saver = state.saver_showing();
     if let Some(minutes) = left {
         // a focus session outranks the music: how many minutes are left
         c.circle(dot, y, mix(3.0, 2.5), Preset::School.accent(), 0.95);
         c.fade = long;
-        c.text(words, y, 13.0, 400, 0.85, 0, &format!("Focus \u{00B7} {minutes}m left"));
+        c.text(words, y, 13.0, 400, 0.85, 0, &match (saver, state.restart_due()) {
+            (true, true) => format!("{minutes}m left"),
+            (true, false) => format!("Focus \u{00B7} {minutes}m"),
+            _ => format!("Focus \u{00B7} {minutes}m left"),
+        });
         c.fade = short;
         c.text(words, y, 11.5, 400, 0.9, 0, &format!("{minutes}m"));
     } else if state.focus_done.is_some() {
@@ -241,15 +268,29 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
         tinted(c, GREEN, |c| c.text(words, y, 13.0, 600, 0.95, 0, "Focus done"));
         c.fade = short;
         tinted(c, GREEN, |c| c.text(words, y, 11.5, 600, 0.95, 0, "Done"));
+    } else if state.saver_announcing() {
+        c.fade = long;
+        c.circle(99.0, y, 3.0, LIME, 0.95);
+        tinted(c, LIME, |c| c.text(112.0, y, 13.0, 600, 0.95, 0, "Saver on"));
     } else {
         c.fade = long;
         if now.has_media {
             c.circle(99.0, y, 3.0, if now.playing { state.preset.accent() } else { WHITE }, if now.playing { 0.95 } else { 0.35 });
-            c.text_in(112.0, y, 13.0, 400, 0.7, if state.restart_due() { 86.0 } else { 96.0 }, &now.title);
+            c.text_in(112.0, y, 13.0, 400, 0.7, match (saver, state.restart_due()) { (true, true) => 62.0, (true, false) => 78.0, (false, true) => 86.0, _ => 96.0 }, &now.title);
         } else {
             c.circle(99.0, y, 2.0, WHITE, 0.35);
-            c.text(112.0, y, 13.0, 400, 0.7, 0, &short_date());
+            let date = short_date();
+            // the badge and the restart dot together leave no room for the weekday
+            let tight = saver && state.restart_due();
+            c.text(112.0, y, 13.0, 400, 0.7, 0, date.split_once(", ").filter(|_| tight).map_or(date.as_str(), |(_, day)| day));
         }
+    }
+    // battery saver: a lime leaf badge, at the right of the full bar and the left of the small one
+    if saver {
+        c.fade = long;
+        saver_badge(c, if state.restart_due() { 187.0 } else { 203.0 }, y, 8.0);
+        c.fade = short;
+        saver_badge(c, 14.0, y, 6.5);
     }
     c.fade = base;
     // a restart is due: a small yellow dot at the right end
@@ -270,6 +311,12 @@ pub fn open(c: &mut Canvas, state: &State) {
     c.text(18.0, 25.0, 22.0, 600, 1.0, 0, &clock());
     c.text(90.0, 27.0, 12.0, 400, 0.6, 0, &date());
     tinted(c, accent, |c| c.text(366.0, 27.0, 10.5, 600, 0.9, 2, &state.preset.name().to_uppercase()));
+    if state.saver_showing() {
+        // on every page: a solid lime chip
+        c.rect(234.0, 17.0, 60.0, 20.0, 10.0, LIME, 1.0);
+        leaf(c, 244.0, 27.0, 5.5, INK, LIME);
+        tinted(c, INK, |c| c.text(253.0, 26.5, 11.0, 600, 1.0, 0, "Saver"));
+    }
     theme_button(c, state);
     close_button(c, state);
 
@@ -280,6 +327,7 @@ pub fn open(c: &mut Canvas, state: &State) {
             enter(c, state, base, 2);
             bible_card(c, state, 12.0, 142.0, 416.0, 66.0);
             rings(c, state, base, 3, 218.0, 72.0, &[claude_usage(state), cpu(state), battery(state)]);
+            saver_switch(c, state);
         }
         Preset::School => {
             enter(c, state, base, 1);
@@ -759,7 +807,87 @@ fn battery(state: &State) -> Ring {
         11..=20 => Some(YELLOW),
         _ => None,
     };
+    // charging and running low still come first; the chip at the top says it then
+    if state.saver_showing() && !b.charging && (b.plugged || b.percent > 20) {
+        (ring.label, ring.tone, ring.alert) = ("Saver on".into(), Some(LIME), true);
+    }
+    let (x, y, w, h) = BATTERY;
+    if lit(state, x, y, w, h) > 0.0 {
+        ring.label = if state.show_saver { "Hide saver" } else { "Show saver" }.into();
+    }
     ring
+}
+
+// ---- battery saver ----
+
+/// How long the bar says "Saver on" in words before only the badge stays.
+const SAVER_ANNOUNCED_FOR: Duration = Duration::from_secs(6);
+/// The battery tile on the Balanced page. A click shows or hides battery saver everywhere.
+const BATTERY: (f32, f32, f32, f32) = (296.0, 218.0, 132.0, 72.0);
+
+/// A leaf leaning right, with its vein in the colour behind it. `r` is half its size.
+fn leaf(c: &mut Canvas, x: f32, y: f32, r: f32, ink: Rgb, behind: Rgb) {
+    for k in 0..=12 {
+        let t = k as f32 / 12.0;
+        let along = (t - 0.5) * 1.7 * r;
+        c.circle(x + along * 0.75, y - along * 0.75, (t * (1.0 - t)).sqrt() * r * 0.95 + 0.25, ink, 1.0);
+    }
+    c.line((x - r * 0.85, y + r * 0.85), (x - r * 0.4, y + r * 0.4), r * 0.2, ink, 1.0);
+    c.line((x - r * 0.35, y + r * 0.35), (x + r * 0.3, y - r * 0.3), r * 0.2, behind, 1.0);
+}
+
+fn saver_badge(c: &mut Canvas, x: f32, y: f32, r: f32) {
+    c.circle(x, y, r, LIME, 1.0);
+    leaf(c, x, y, r * 0.65, INK, LIME);
+}
+
+/// The leaf in the corner of the battery tile: lime when battery saver is shown, crossed out when hidden.
+fn saver_switch(c: &mut Canvas, state: &State) {
+    let (x, y, w, h) = BATTERY;
+    let hover = lit(state, x, y, w, h);
+    c.outline(x, y, w, h, 16.0, WHITE, 0.25 * hover);
+    let (lx, ly) = (x + w - 14.0, y + 14.0);
+    if state.saver_showing() {
+        c.outline(x, y, w, h, 16.0, LIME, 0.8);
+        saver_badge(c, lx, ly, 8.0);
+    } else if state.show_saver {
+        leaf(c, lx, ly, 5.0, LIME, INK);
+    } else {
+        leaf(c, lx, ly, 5.0, GREY, INK);
+        c.line((lx - 6.0, ly - 6.0), (lx + 6.0, ly + 6.0), 1.6, WHITE, 0.9);
+    }
+}
+
+fn saver_click(state: &mut State, x: f32, y: f32) -> bool {
+    let (left, top, w, h) = BATTERY;
+    let hit = state.preset == Preset::Balanced && (left..=left + w).contains(&x) && (top..=top + h).contains(&y);
+    if hit {
+        state.show_saver = !state.show_saver;
+        saver::remember(state.show_saver);
+    }
+    hit
+}
+
+mod saver {
+    use std::path::PathBuf;
+
+    fn file() -> Option<PathBuf> {
+        std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Documents").join("Island").join("battery-saver.txt"))
+    }
+
+    /// Shown unless "hide" was chosen.
+    pub fn shown() -> bool {
+        file().and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|t| t.trim_start_matches('\u{FEFF}').trim() != "hide")
+    }
+
+    pub fn remember(show: bool) {
+        if let Some(f) = file() {
+            if let Some(folder) = f.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            let _ = std::fs::write(f, if show { "show" } else { "hide" });
+        }
+    }
 }
 
 /// A row of three ring tiles; each rises in and sweeps up on its own beat, starting at card `k`.
@@ -1291,6 +1419,9 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
             state.now.volume = Some(level);
             return Some(Command::Volume(level));
         }
+    }
+    if saver_click(state, x, y) {
+        return Some(Command::Wake);
     }
     if restart_click(state, x, y) {
         return Some(Command::Wake);

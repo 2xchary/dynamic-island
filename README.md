@@ -28,6 +28,7 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
 - **Play**: starts an emulator from an external drive, and shows your controllers.
 - **School**: what is due next in Canvas, and a 25-minute focus timer.
 - **Balanced**: music, rings, and a shortcut to the Life Bible app.
+  Click the battery card to show or hide when battery saver is on.
 - **Create**: GitHub (needs the [`gh`](https://cli.github.com) tool, signed in) and Claude
   (reads only session status and plan usage from Claude's files on your PC).
 
@@ -41,11 +42,12 @@ All optional, all plain text, kept in `Documents\Island` and never in this folde
 | --- | --- |
 | `restart-hours.txt` | Hours of uptime before the restart reminder (default 9) |
 | `theme.txt` | `light` or `dark` |
+| `battery-saver.txt` | `show` or `hide`: the lime leaf while battery saver (energy saver) is on |
 | `canvas-calendar.txt` | Your Canvas calendar feed link. Keep it private |
 | `emulator.txt` | Emulator name on line 1 (its program is that name + `.exe`), then any other files that mark its folder |
 | `emulation.txt`, `controller.txt` | Remembered by the island itself |
 
-Restart the island after changing `restart-hours.txt`, `theme.txt` or `emulator.txt`.
+Restart the island after changing `restart-hours.txt`, `theme.txt`, `battery-saver.txt` or `emulator.txt`.
 
 ## Testing
 

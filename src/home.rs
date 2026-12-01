@@ -20,6 +20,7 @@ use crate::game::Game;
 use crate::github::{self, Check, Feed};
 use crate::media::{Command, Now};
 use crate::system::{Stats, HISTORY};
+use crate::alerts::Alerts;
 use crate::usage::Usage;
 use crate::win::local_time;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 pub const PILL: (f32, f32) = (220.0, 32.0);
 /// The smaller bar against the top edge, while a maximized window is in front.
 pub const TUCKED: (f32, f32) = (112.0, 20.0);
+/// How much wider the bar grows to say something.
+pub const ALERT_ROOM: f32 = 70.0;
 /// How wide it is when the focus timer has to fit too.
 pub const TUCKED_FOCUS: f32 = 140.0;
 pub const OPEN: (f32, f32) = (440.0, 340.0);
@@ -110,6 +113,7 @@ pub struct State {
     pub snoozed: Option<Instant>,    // when the restart popup was last put off
     pub show_saver: bool,            // say when battery saver is on (remembered in Documents\Island\battery-saver.txt)
     pub saver_since: Option<Instant>, // when battery saver was seen turning on
+    pub alerts: Alerts,            // brief messages on the small bar
     pub light: bool,               // light theme (remembered in Documents\Island\theme.txt)
 }
 
@@ -143,6 +147,7 @@ impl State {
             snoozed: None,
             show_saver: saver::shown(),
             saver_since: None,
+            alerts: Alerts::default(),
             light: theme::light(),
         }
     }
@@ -294,6 +299,14 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     let long = base * (1.0 - tuck * 2.5).max(0.0);
     let short = base * ((tuck - 0.5) * 2.0).max(0.0);
     let (dot, words) = (mix(99.0, 90.0), mix(112.0, 98.0));
+    if let Some(alert) = state.alerts.showing() {
+        // an alert has the bar to itself until it is over
+        c.fade = long;
+        c.circle(99.0, y, 3.0, alert.tone, 0.95);
+        tinted(c, alert.tone, |c| c.text_in(112.0, y, 13.0, 600, 0.95, PILL.0 + ALERT_ROOM - 124.0, &alert.text));
+        c.fade = base;
+        return;
+    }
     let left = state.focus_left().map(|left| (left / 60.0).ceil() as u32);
     let now = &state.now;
     let saver = state.saver_showing();

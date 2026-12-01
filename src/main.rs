@@ -20,6 +20,7 @@
 //   --game-print N     print the graphics load and Omen mode N times, then quit
 //   --screen-print N   print Windows' full-screen answer once a second, N times, then quit
 //   --seconds N        a test run that quits after N seconds (without it: stays on, one copy only)
+//   --alert TEXT       with --picture: the bar saying this
 //   --uptime-hours N   pretend Windows has been on this long
 //   --saver            pretend battery saver is on
 //   --preset NAME      gaming, school, balanced or create
@@ -29,6 +30,7 @@
 #![windows_subsystem = "windows"]
 
 mod ai;
+mod alerts;
 mod bible;
 mod calendar;
 mod canvas;
@@ -46,7 +48,7 @@ mod usage;
 mod win;
 
 use canvas::Canvas;
-use home::{Preset, State, OPEN, PILL, TUCKED, TUCKED_FOCUS};
+use home::{Preset, State, ALERT_ROOM, OPEN, PILL, TUCKED, TUCKED_FOCUS};
 use media::{Command, Link};
 use std::cell::RefCell;
 use std::mem::zeroed;
@@ -86,6 +88,7 @@ struct App {
     shown_saver: (bool, bool),
     tucked: bool, // should be smaller, against the top edge
     tuck: f32,    // 0 = full bar, 1 = tucked; moves towards `tucked`
+    popped: f32,  // 0 = normal, 1 = wide enough for an alert
     tucked_width: f32, // wider while the focus timer shows; moves towards its goal
 }
 
@@ -107,7 +110,7 @@ impl App {
     /// The size of the bar when it is not open.
     fn closed(&self) -> (f32, f32) {
         let e = self.eased_tuck();
-        (PILL.0 + (self.tucked_width - PILL.0) * e, PILL.1 + (TUCKED.1 - PILL.1) * e)
+        (PILL.0 + (self.tucked_width - PILL.0) * e + ALERT_ROOM * self.popped * self.popped * (3.0 - 2.0 * self.popped), PILL.1 + (TUCKED.1 - PILL.1) * e)
     }
 
     fn tucked_width_goal(&self) -> f32 {
@@ -144,7 +147,7 @@ impl App {
     /// The big drawing surface only exists while the island is open, to keep memory low.
     fn fit_canvas(&mut self) {
         // closed, it stays the full bar's size, so nothing is remade while tucking
-        let base = if self.progress > 0.0 { (OPEN.0 + (OPEN.0 - TUCKED.0) * OVERSHOOT, OPEN.1 + (OPEN.1 - TUCKED.1) * OVERSHOOT) } else { PILL };
+        let base = if self.progress > 0.0 { (OPEN.0 + (OPEN.0 - TUCKED.0) * OVERSHOOT, OPEN.1 + (OPEN.1 - TUCKED.1) * OVERSHOOT) } else { (PILL.0 + ALERT_ROOM, PILL.1) };
         let (w, h) = ((base.0 * self.scale).round() as i32, (base.1 * self.scale).round() as i32);
         if (self.canvas.w, self.canvas.h) != (w, h) {
             self.canvas = Canvas::new(w, h, self.scale);
@@ -188,6 +191,7 @@ impl App {
         self.hidden = hide;
         // closed again, which also frees the large drawing surface
         (self.progress, self.opening, self.inside_since, self.outside_since) = (0.0, false, None, None);
+        self.popped = 0.0;
         self.media.set_open(false);
         self.state.game.update(false);
         self.last_tick = Instant::now();
@@ -248,8 +252,11 @@ impl App {
             }
         }
         // read once a second even while closed, so the graph is already filled on opening
-        if self.state.stats.update() && self.progress > 0.0 {
-            changed = true;
+        if self.state.stats.update() {
+            let stats = &self.state.stats;
+            self.state.alerts.power(stats.battery, now);
+            self.state.alerts.load(stats.cpu, stats.ram, now);
+            changed |= self.progress > 0.0;
         }
         if self.state.usage.update() && self.progress > 0.0 {
             changed = true;
@@ -272,14 +279,26 @@ impl App {
         if self.progress == 0.0 {
             self.state.settings = false; // opens on its cards again next time
         }
+        let claude = self.state.tools.iter().find(|t| t.is_claude() && t.on).map(|t| t.counts);
+        self.state.alerts.claude(claude, now);
+        if self.state.alerts.tick(now, self.progress == 0.0 && !self.opening) {
+            println!("{age:.2}s alert {:?}", self.state.alerts.showing().map(|a| &a.text));
+            changed = true;
+        }
         // only changes while closed, so an open island never jumps
         if self.progress == 0.0 {
-            let tucked = !self.stay_open && status != ai::Status::NeedsYou && maximized_in_front();
+            let tucked = !self.stay_open && self.state.alerts.showing().is_none() && status != ai::Status::NeedsYou && maximized_in_front();
             if tucked != self.tucked {
                 println!("{age:.2}s {}", if tucked { "tucked" } else { "untucked" });
                 self.tucked = tucked;
                 changed = true;
             }
+        }
+        let pop = if self.state.alerts.showing().is_some() { 1.0 } else { 0.0 };
+        if self.popped != pop {
+            let step = passed.min(0.017) / TUCK_TIME;
+            self.popped += (pop - self.popped).clamp(-step, step);
+            changed = true;
         }
         if self.tucking() {
             // the short cap stops a jump on the first step after resting
@@ -398,7 +417,7 @@ unsafe fn on_timer(hwnd: Handle) {
             app.draw();
         }
         // tick quickly while something is happening, slowly while resting
-        let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking();
+        let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking() || app.popped != if app.state.alerts.showing().is_some() { 1.0 } else { 0.0 };
         let needs_you = app.state.status() == ai::Status::NeedsYou;
         Ok((changed, busy, needs_you, app.size(), app.top()))
     });
@@ -570,6 +589,9 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
             None => calendar::fetch(),
         };
     }
+    if let Some(text) = std::env::args().skip_while(|a| a != "--alert").nth(1) {
+        state.alerts.say(text, Instant::now());
+    }
     state.usage.update();
     let mut link = Link::start();
     link.set_open(true);
@@ -597,7 +619,13 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
     let size = if open { OPEN } else { small };
     let mut c = Canvas::new((size.0 * scale).round() as i32, (size.1 * scale).round() as i32, scale);
     c.light = if std::env::args().any(|a| a == "--dark") { false } else if std::env::args().any(|a| a == "--light") { true } else { state.light };
+    let light = c.light;
     c.clear(veil(c.light));
+    if state.alerts.tick(Instant::now(), true) {
+        c = Canvas::new(((PILL.0 + ALERT_ROOM) * scale).round() as i32, c.h, scale);
+        c.light = light;
+        c.clear(veil(light));
+    }
     if open { home::open(&mut c, &state) } else { home::pill(&mut c, &state, tuck) }
     if let Err(problem) = c.save(file, (40, 40, 42)) {
         println!("could not save: {problem}");
@@ -694,6 +722,7 @@ fn main() {
             shown_saver: (false, false),
             tucked: false,
             tuck: 0.0,
+            popped: 0.0,
             tucked_width: TUCKED.0,
             canvas,
             scale,

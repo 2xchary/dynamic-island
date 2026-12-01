@@ -34,6 +34,10 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
 
 Anything you don't have installed simply shows as empty.
 
+For a few seconds the small bar also says when the charger goes in or out, the battery falls to
+20, 10 or 5%, Claude finishes or needs you, and which app is slowing the laptop down (processor
+or memory at 90% or more for 30 seconds).
+
 ## AI tools
 
 The island shows what your AI tools are doing: Claude as its mascot, any other as its first letter.

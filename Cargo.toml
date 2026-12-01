@@ -3,6 +3,9 @@ name = "island"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+play = [] # a personal page; left out unless asked for
+
 [dependencies]
 
 [profile.release]

@@ -1,26 +1,22 @@
-// Chats that run in the cloud (claude.ai chats, cloud sessions) leave no file on this
-// computer, so the island also looks at the Claude app's window: while a reply is being
-// written, the window shows a "Stop response" button. This counts those buttons through
-// Windows' accessibility interface (UI Automation). Only button names are read, never
-// the conversation. It only sees chats that are open in the window.
+// Which programs are running, and whether an AI tool's window shows it writing a reply: while
+// it does, the window has a stop button. This counts those buttons through Windows'
+// accessibility interface (UI Automation). Only button names are read, never the
+// conversation, and only in the windows of tools that are switched on and running.
 //
 // Calls are made directly on Windows' interfaces, as in media.rs: `slot(object, n)` is
 // the n-th function of an interface.
 
-use crate::win::{lookup, wide};
+use crate::win::lookup;
 use std::ffi::c_void;
 use std::mem::transmute_copy;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Once;
-use std::time::Duration;
 
 type Ptr = *mut c_void;
 
-/// The button's name while a reply is being written. One place to change if it is renamed.
-const STOP_BUTTON: &str = "Stop response";
+/// What the button is called while a reply is being written, whichever tool it is. Whole names
+/// only: a plain "Stop" is on too many other buttons.
+const STOP_BUTTONS: [&str; 6] = ["stop response", "stop generating", "stop generating response", "stop streaming", "stop answering", "stop generation"];
 const RUNNING: &str = " running"; // a step still going, e.g. "Compacting conversation history running"
-const EVERY: Duration = Duration::from_secs(2);
 
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
@@ -43,30 +39,52 @@ struct Variant {
 #[link(name = "user32")]
 extern "system" {
     fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    fn QueryFullProcessImageNameW(process: isize, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Process32FirstW(snapshot: isize, entry: *mut Entry) -> i32;
+    fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
     fn CloseHandle(handle: isize) -> i32;
 }
 
-static REPLYING: AtomicUsize = AtomicUsize::new(0);
-static START: Once = Once::new();
-
-/// How many chats the Claude window shows writing a reply right now.
-pub fn replying() -> usize {
-    START.call_once(|| {
-        std::thread::spawn(|| unsafe { watch() });
-    });
-    REPLYING.load(Ordering::Relaxed)
+/// One program in Windows' list (PROCESSENTRY32W).
+#[repr(C)]
+struct Entry {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    priority: i32,
+    flags: u32,
+    file: [u16; 260],
 }
 
-/// Looks once, right now (for the --claude-print check).
-pub fn look_now() -> Option<usize> {
-    unsafe { Probe::new()?.count() }
+/// Every running program: its file name in lower case, and its number.
+pub fn processes() -> Vec<(String, u32)> {
+    let mut all = Vec::new();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(2, 0);
+        if list == -1 {
+            return all;
+        }
+        let mut entry: Entry = std::mem::zeroed();
+        entry.size = std::mem::size_of::<Entry>() as u32;
+        let mut more = Process32FirstW(list, &mut entry);
+        while more != 0 {
+            let end = entry.file.iter().position(|&c| c == 0).unwrap_or(260);
+            all.push((String::from_utf16_lossy(&entry.file[..end]).to_lowercase(), entry.pid));
+            more = Process32NextW(list, &mut entry);
+        }
+        CloseHandle(list);
+    }
+    all
 }
 
 unsafe fn slot<F>(object: Ptr, index: usize) -> F {
@@ -94,45 +112,40 @@ unsafe fn find<F>(library: &str, name: &[u8]) -> Option<F> {
     (!address.is_null()).then(|| transmute_copy(&address))
 }
 
-/// Is this window the Claude desktop app (not the island, not a browser)?
-unsafe fn is_claude_app(hwnd: isize) -> bool {
-    let mut pid = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    let process = OpenProcess(0x1000, 0, pid); // only "may ask basic facts"
-    if process == 0 {
-        return false;
-    }
-    let mut buffer = [0u16; 1024];
-    let mut size = buffer.len() as u32;
-    let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size) != 0;
-    CloseHandle(process);
-    let path = String::from_utf16_lossy(&buffer[..size as usize]).to_lowercase();
-    ok && path.ends_with("\\claude.exe") && !path.contains("claude-code")
-}
-
-/// Every top-level window of the Claude app (Electron windows share one class).
-unsafe fn claude_windows() -> Vec<isize> {
-    let class = wide("Chrome_WidgetWin_1");
+/// Every visible top-level window of these programs.
+unsafe fn windows(pids: &[u32]) -> Vec<isize> {
     let mut found = Vec::new();
     let mut hwnd = 0;
     loop {
-        hwnd = FindWindowExW(0, hwnd, class.as_ptr(), std::ptr::null());
+        hwnd = FindWindowExW(0, hwnd, std::ptr::null(), std::ptr::null());
         if hwnd == 0 {
             return found;
         }
-        if is_claude_app(hwnd) {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pids.contains(&pid) && IsWindowVisible(hwnd) != 0 {
             found.push(hwnd);
         }
     }
 }
 
-struct Probe {
+pub struct Probe {
     automation: Com,
     buttons: Com, // "is a button"
     free_text: unsafe extern "system" fn(Ptr),
 }
 
 impl Probe {
+    /// Made and used on one thread only.
+    pub fn start() -> Option<Probe> {
+        unsafe { Probe::new() }
+    }
+
+    /// How many replies these programs' windows show being written right now.
+    pub fn replying(&self, pids: &[u32], stop: Option<&str>) -> usize {
+        unsafe { windows(pids).into_iter().map(|w| self.count_in(w, stop)).sum() }
+    }
+
     unsafe fn new() -> Option<Probe> {
         let initialize: unsafe extern "system" fn(Ptr, u32) -> i32 = find("ole32.dll", b"CoInitializeEx\0")?;
         let create: unsafe extern "system" fn(*const Guid, Ptr, u32, *const Guid, *mut Ptr) -> i32 =
@@ -164,7 +177,7 @@ impl Probe {
 
     /// Chats writing a reply in one window: each shows a stop button. A chat that is
     /// compacting has no stop button but shows a step named "... running".
-    unsafe fn count_in(&self, hwnd: isize) -> usize {
+    unsafe fn count_in(&self, hwnd: isize, stop: Option<&str>) -> usize {
         let from_window: unsafe extern "system" fn(Ptr, isize, *mut Ptr) -> i32 = slot(self.automation.0, 6);
         let mut out = null_mut();
         let Some(window) = take(from_window(self.automation.0, hwnd, &mut out), out) else { return 0 };
@@ -179,8 +192,8 @@ impl Probe {
         for i in 0..n {
             let mut out = null_mut();
             let Some(button) = take(element(list.0, i, &mut out), out) else { continue };
-            let name = self.name(button.0);
-            if name == STOP_BUTTON {
+            let name = self.name(button.0).to_lowercase();
+            if STOP_BUTTONS.contains(&name.as_str()) || stop == Some(name.as_str()) {
                 stops += 1;
             } else if name.ends_with(RUNNING) {
                 running = true;
@@ -189,19 +202,4 @@ impl Probe {
         stops.max(running as usize)
     }
 
-    /// None if the Claude app is not open.
-    unsafe fn count(&self) -> Option<usize> {
-        let windows = claude_windows();
-        (!windows.is_empty()).then(|| windows.into_iter().map(|w| self.count_in(w)).sum())
-    }
-}
-
-unsafe fn watch() {
-    let Some(probe) = Probe::new() else { return };
-    loop {
-        let n = probe.count();
-        REPLYING.store(n.unwrap_or(0), Ordering::Relaxed);
-        // With the app closed, look less often.
-        std::thread::sleep(if n.is_some() { EVERY } else { EVERY * 3 });
-    }
 }

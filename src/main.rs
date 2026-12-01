@@ -1,7 +1,7 @@
 // The island: a small frosted bar at the top centre that opens into a card home
 // when the mouse rests on it. The × on the open island quits.
 // While a maximized window is in front, the bar is smaller and sits against the top edge,
-// unless Claude needs you.
+// unless an AI tool needs you.
 //
 // Scroll over the open island to change the volume.
 //
@@ -9,27 +9,31 @@
 //   --media-print      print what it can read about music and volume, then quit
 //   --set-volume 0.5   set the volume, print, then quit
 //   --system-print N   print processor, memory and battery N times, then quit
-//   --claude-print     print what Claude is doing, then quit
+//   --ai-print         print every AI tool and what it is doing, then quit
+//   --ai-report N W    a tool's hook saying what it does: its name, then working, needs, done or closed
 //   --usage-print      print the Claude plan usage it can read, then quit
-//   --claude WORD      pretend: working, done, needs or closed
+//   --ai WORD          pretend the first tool is: working, done, needs, open or closed
+//   --ai-name NAME     with --ai: pretend it of this tool instead
+//   --settings         with --picture --open: the settings page
 //   --picture FILE     draw one picture to a .bmp file without showing anything
 //                      (add --open for the open home; or --tucked, --focus, --announce for the bar)
 //   --game-print N     print the graphics load and Omen mode N times, then quit
 //   --screen-print N   print Windows' full-screen answer once a second, N times, then quit
 //   --seconds N        a test run that quits after N seconds (without it: stays on, one copy only)
-//   --emu-print        print the the emulator drive and the controllers it finds, then quit
 //   --uptime-hours N   pretend Windows has been on this long
 //   --saver            pretend battery saver is on
-//   --preset NAME      gaming, play, school, balanced or create
+//   --preset NAME      gaming, school, balanced or create
 //   --ics FILE         with --picture: read Canvas items from this calendar file instead
 //   --open             stay open
 //   --demo             pretend the mouse rests on it from 1s to 4s (the real mouse is not moved)
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod bible;
 mod calendar;
 mod canvas;
 mod claude;
+#[cfg(feature = "play")]
 mod emu;
 mod game;
 mod github;
@@ -72,8 +76,7 @@ struct App {
     quit_after: f32,
     stay_open: bool,
     demo: bool,
-    claude: claude::Watch,
-    pretend_claude: Option<claude::Status>,
+    pretend: Option<ai::Status>,
     media: Link,
     hidden: bool, // out of the way while something fills the screen
     looked_at: Option<Instant>,
@@ -256,20 +259,22 @@ impl App {
         if self.state.game.update(game) {
             changed = true;
         }
-        // the the emulator drive and the controllers: only while the Play page is open
+        #[cfg(feature = "play")] // read only while that page is open
         if self.state.emu.update(self.state.preset == Preset::Play && self.progress > 0.0) {
             changed = true;
         }
-        self.claude.update();
-        let status = self.pretend_claude.unwrap_or(self.claude.status);
-        if status != self.state.claude {
-            println!("{age:.2}s claude {status:?}");
-            self.state.claude = status;
-            changed = true;
+        if let Some(tools) = ai::newest().map(|t| pretended(t, self.pretend)) {
+            if self.state.take_tools(tools) {
+                changed = true;
+            }
+        }
+        let status = self.state.status();
+        if self.progress == 0.0 {
+            self.state.settings = false; // opens on its cards again next time
         }
         // only changes while closed, so an open island never jumps
         if self.progress == 0.0 {
-            let tucked = !self.stay_open && status != claude::Status::NeedsYou && maximized_in_front();
+            let tucked = !self.stay_open && status != ai::Status::NeedsYou && maximized_in_front();
             if tucked != self.tucked {
                 println!("{age:.2}s {}", if tucked { "tucked" } else { "untucked" });
                 self.tucked = tucked;
@@ -286,12 +291,8 @@ impl App {
             self.tucked_width += (width - self.tucked_width).clamp(-reach, reach);
             changed = true;
         }
-        if self.claude.counts != self.state.sessions {
-            self.state.sessions = self.claude.counts;
-            changed = self.progress > 0.0 || changed;
-        }
         // the "needs you" glow breathes, about 20 pictures a second
-        if status == claude::Status::NeedsYou && self.last_draw.elapsed().as_secs_f32() >= 0.05 {
+        if status == ai::Status::NeedsYou && self.last_draw.elapsed().as_secs_f32() >= 0.05 {
             changed = true;
         }
         if let Ok(feed) = self.github.try_lock() {
@@ -318,8 +319,8 @@ impl App {
             self.shown_saver = saver;
             changed = true;
         }
-        // the logo turns while Claude works, on the small bar too (about 8 pictures a second)
-        if status == claude::Status::Working && self.last_draw.elapsed().as_secs_f32() >= 0.11 {
+        // the mascot walks while its tool works, on the small bar too (about 8 pictures a second)
+        if status == ai::Status::Working && self.last_draw.elapsed().as_secs_f32() >= 0.11 {
             changed = true;
         }
         if changed {
@@ -398,7 +399,7 @@ unsafe fn on_timer(hwnd: Handle) {
         }
         // tick quickly while something is happening, slowly while resting
         let busy = app.progress > 0.0 || app.inside_since.is_some() || app.tucking();
-        let needs_you = app.state.claude == claude::Status::NeedsYou;
+        let needs_you = app.state.status() == ai::Status::NeedsYou;
         Ok((changed, busy, needs_you, app.size(), app.top()))
     });
     match update {
@@ -521,13 +522,27 @@ fn print_media(set_volume: Option<f32>) {
     }
 }
 
-fn pretend(word: String) -> claude::Status {
+fn pretend(word: String) -> ai::Status {
     match word.as_str() {
-        "working" => claude::Status::Working,
-        "needs" => claude::Status::NeedsYou,
-        "closed" => claude::Status::Closed,
-        _ => claude::Status::Done,
+        "working" => ai::Status::Working,
+        "needs" => ai::Status::NeedsYou,
+        "open" => ai::Status::Open,
+        "closed" => ai::Status::Closed,
+        _ => ai::Status::Done,
     }
+}
+
+/// For tests: only one tool (--ai-name, or the first) does anything, and it does this.
+fn pretended(mut tools: Vec<ai::Tool>, status: Option<ai::Status>) -> Vec<ai::Tool> {
+    if let Some(status) = status {
+        let name = std::env::args().skip_while(|a| a != "--ai-name").nth(1).unwrap_or_else(|| tools[0].name.clone());
+        for tool in &mut tools {
+            let chosen = tool.name == name;
+            tool.on |= chosen;
+            tool.status = if chosen { status } else { ai::Status::Closed };
+        }
+    }
+    tools
 }
 
 /// The uptime to pretend (--uptime-hours), in minutes.
@@ -540,14 +555,12 @@ fn pretend_saver() -> bool {
     std::env::args().any(|a| a == "--saver")
 }
 
-fn save_picture(file: &str, preset: Preset, open: bool, status: claude::Status, ics: Option<String>) {
+fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Status>, ics: Option<String>) {
     let mut state = State::new(preset);
-    state.claude = status;
+    state.take_tools(pretended(ai::look_now(), pretend));
+    state.settings = std::env::args().any(|a| a == "--settings");
     state.stats.pretend_uptime = pretend_uptime();
     state.stats.pretend_saver = pretend_saver();
-    let mut watch = claude::Watch::default();
-    watch.update();
-    state.sessions = watch.counts;
     if open && preset == Preset::Create {
         state.github = github::fetch();
     }
@@ -563,6 +576,7 @@ fn save_picture(file: &str, preset: Preset, open: bool, status: claude::Status, 
     for _ in 0..if open { 20 } else { 2 } {
         state.stats.update();
         state.game.update(open && preset == Preset::Gaming);
+        #[cfg(feature = "play")]
         state.emu.update(open && preset == Preset::Play);
         std::thread::sleep(std::time::Duration::from_millis(1010));
     }
@@ -625,11 +639,19 @@ fn main() {
         }
         return;
     }
+    #[cfg(feature = "play")]
     if flag("--emu-print") {
         return emu::print();
     }
-    if flag("--claude-print") {
-        return println!("claude: {:?} (sessions say {:?}; Claude window shows {:?} replies being written)", claude::read(), claude::words(), screen::look_now());
+    if flag("--ai-print") {
+        return ai::print();
+    }
+    if flag("--ai-report") {
+        let word = args.iter().position(|a| a == "--ai-report").and_then(|i| args.get(i + 2)).cloned().unwrap_or_default();
+        if !ai::write_report(&value("--ai-report").unwrap_or_default(), &word) {
+            std::process::exit(1);
+        }
+        return;
     }
     if flag("--usage-print") {
         return match usage::read() {
@@ -643,6 +665,7 @@ fn main() {
     }
     let preset = match value("--preset").as_deref() {
         Some("gaming") => Preset::Gaming,
+        #[cfg(feature = "play")]
         Some("play") => Preset::Play,
         Some("school") => Preset::School,
         Some("create") => Preset::Create,
@@ -650,8 +673,7 @@ fn main() {
     };
 
     if let Some(file) = value("--picture") {
-        let status = value("--claude").map_or_else(claude::read, pretend);
-        return save_picture(&file, preset, flag("--open"), status, value("--ics"));
+        return save_picture(&file, preset, flag("--open"), value("--ai").map(pretend), value("--ics"));
     }
     if value("--seconds").is_none() && already_running() {
         return;
@@ -689,8 +711,7 @@ fn main() {
             media: Link::start(),
             hidden: false,
             looked_at: None,
-            claude: Default::default(),
-            pretend_claude: value("--claude").map(pretend),
+            pretend: value("--ai").map(pretend),
         };
         app.state.stats.pretend_uptime = pretend_uptime();
         app.state.stats.pretend_saver = pretend_saver();

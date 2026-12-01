@@ -1,7 +1,7 @@
 # Dynamic Island for Windows
 
 A small frosted bar at the top centre of the screen that opens into a set of cards when the
-mouse rests on it: clock, music, volume, CPU/GPU/RAM, battery, and pages for gaming, emulation,
+mouse rests on it: clock, music, volume, CPU/GPU/RAM, battery, and pages for gaming,
 school and coding. Native Rust with no crate dependencies; everything is drawn and read
 through Windows' own interfaces.
 
@@ -25,7 +25,6 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
 
 - **Gaming**: CPU graph, GPU and RAM, uptime, and a reminder to restart once Windows has been
   up for 9 hours. "Later" puts it off for 4. The performance mode needs OMEN Gaming Hub.
-- **Play**: starts an emulator from an external drive, and shows your controllers.
 - **School**: what is due next in Canvas, and a 25-minute focus timer.
 - **Balanced**: music, rings, and a shortcut to the Life Bible app.
   Click the battery card to show or hide when battery saver is on.
@@ -34,6 +33,21 @@ Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`
   (reads only session status and plan usage from Claude's files on your PC).
 
 Anything you don't have installed simply shows as empty.
+
+## AI tools
+
+The island shows what your AI tools are doing: Claude as its mascot, any other as its first letter.
+The gear at the top opens a page of switches for which to detect, and **Add another tool** takes
+any program at all. What it can tell depends on the tool:
+
+- its program runs: *Open*;
+- its window shows a stop button while it writes (named in `ai-tools.txt`, or a common name): *Working*;
+- it says so itself: any tool with hooks can run `island.exe --ai-report "NAME" working`
+  (or `needs`, `done`, `closed`). Claude Code's session files count as this already.
+
+Reports lapse after half an hour. Only program names, button names and these words are
+read, never conversations. Built-in names are guesses at each tool's usual program: correct one by
+adding a line with the same name.
 
 ## Your settings
 
@@ -45,10 +59,10 @@ All optional, all plain text, kept in `Documents\Island` and never in this folde
 | `theme.txt` | `light` or `dark` |
 | `battery-saver.txt` | `show` or `hide`: the lime leaf while battery saver (energy saver) is on |
 | `canvas-calendar.txt` | Your Canvas calendar feed link. Keep it private |
-| `emulator.txt` | Emulator name on line 1 (its program is that name + `.exe`), then any other files that mark its folder |
-| `emulation.txt`, `controller.txt` | Remembered by the island itself |
+| `ai-tools.txt` | AI tools of your own to detect: a line is the name, its program and (optionally) its stop button, with upright bars between. Read live |
+| `ai-off.txt` | AI tools switched off, one a line (the settings page writes it) |
 
-Restart the island after changing `restart-hours.txt`, `theme.txt`, `battery-saver.txt` or `emulator.txt`.
+Restart the island after changing `restart-hours.txt`, `theme.txt` or `battery-saver.txt`.
 
 ## Testing
 

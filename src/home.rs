@@ -1,5 +1,5 @@
 // What the island shows: the resting pill and the card home of each page.
-// Clock, date, music, volume, CPU, RAM, battery, graphics load, Omen mode, Claude's sessions,
+// Clock, date, music, volume, CPU, RAM, battery, graphics load, Omen mode, the AI tools,
 // Claude usage, GitHub, the Canvas calendar and the focus timer are real, and the Bible
 // card opens Life Bible.
 //
@@ -13,7 +13,8 @@
 
 use crate::calendar::{self, Agenda, Due};
 use crate::canvas::{Canvas, Rgb, WHITE};
-use crate::claude::Status;
+use crate::ai::{self, Status, Tool};
+#[cfg(feature = "play")]
 use crate::emu::{self, Emu};
 use crate::game::Game;
 use crate::github::{self, Check, Feed};
@@ -42,16 +43,34 @@ const LIME: Rgb = (0xC6, 0xE8, 0x4F); // battery saver
 const BUTTON_Y: f32 = 314.0;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Preset { Gaming, Play, School, Balanced, Create }
+pub enum Preset {
+    Gaming,
+    #[cfg(feature = "play")]
+    Play,
+    School,
+    Balanced,
+    Create,
+}
 
 impl Preset {
+    #[cfg(feature = "play")]
     const ALL: [Preset; 5] = [Preset::Gaming, Preset::Play, Preset::School, Preset::Balanced, Preset::Create];
+    #[cfg(not(feature = "play"))]
+    const ALL: [Preset; 4] = [Preset::Gaming, Preset::School, Preset::Balanced, Preset::Create];
     pub fn name(self) -> &'static str {
-        match self { Preset::Gaming => "Gaming", Preset::Play => "Play", Preset::School => "School", Preset::Balanced => "Balanced", Preset::Create => "Create" }
+        match self {
+            Preset::Gaming => "Gaming",
+            #[cfg(feature = "play")]
+            Preset::Play => "Play",
+            Preset::School => "School",
+            Preset::Balanced => "Balanced",
+            Preset::Create => "Create",
+        }
     }
     fn accent(self) -> Rgb {
         match self {
             Preset::Gaming => (0xFF, 0x8F, 0x7A),
+            #[cfg(feature = "play")]
             Preset::Play => (0xFF, 0x9E, 0xD8),
             Preset::School => (0x8F, 0xD4, 0xFF),
             Preset::Balanced => (0xC9, 0xB6, 0xFF),
@@ -70,11 +89,14 @@ pub struct State {
     pub beat: f32,    // seconds, drives the equalizer
     pub level: f32,   // how loud it is right now, 0..1
     pub stats: Stats, // processor, memory, battery
-    pub claude: Status,
-    pub sessions: [usize; 3], // Claude sessions working, needing you, done
+    pub tools: Vec<Tool>, // the AI tools
+    switched: Vec<(String, bool, Instant)>, // switches just clicked, until the next look has them
+    pub settings: bool,   // the settings page is shown instead of the cards
+    settings_page: usize,
     pub usage: Usage,
     pub game: Game, // graphics load and Omen mode, read only for the Gaming page
-    pub emu: Emu,   // the the emulator drive and the controllers, read only for the Play page
+    #[cfg(feature = "play")]
+    pub emu: Emu,   // the emulator drive and the controllers, read only for the Play page
     pub github: Feed,
     pub agenda: Agenda,            // what is due next in Canvas
     pub focus: Option<Instant>,    // when the running focus session ends
@@ -100,10 +122,13 @@ impl State {
             beat: 0.0,
             level: 0.0,
             stats: Default::default(),
-            claude: Default::default(),
-            sessions: [0; 3],
+            tools: Vec::new(),
+            switched: Vec::new(),
+            settings: false,
+            settings_page: 0,
             usage: Default::default(),
             game: Default::default(),
+            #[cfg(feature = "play")]
             emu: Default::default(),
             github: Default::default(),
             agenda: Default::default(),
@@ -120,6 +145,27 @@ impl State {
             saver_since: None,
             light: theme::light(),
         }
+    }
+    /// Takes the newest look at the AI tools. Returns true if anything changed.
+    pub fn take_tools(&mut self, mut tools: Vec<Tool>) -> bool {
+        // a look that began before a click does not know of it yet
+        self.switched.retain(|(name, on, at)| at.elapsed().as_secs() < 8 && tools.iter().any(|t| &t.name == name && t.on != *on));
+        for (name, on, _) in &self.switched {
+            if let Some(tool) = tools.iter_mut().find(|t| &t.name == name) {
+                tool.on = *on;
+            }
+        }
+        let changed = tools != self.tools;
+        self.tools = tools;
+        changed
+    }
+    /// What the most important AI tool is doing.
+    pub fn status(&self) -> Status {
+        ai::lead(&self.tools).map_or(Status::Closed, |t| t.status)
+    }
+    /// Whether Claude's plan usage is wanted.
+    fn claude_on(&self) -> bool {
+        self.tools.iter().any(|t| t.is_claude() && t.on)
     }
     /// True while something is still moving in, so it needs drawing often.
     pub fn settling(&self) -> bool {
@@ -242,7 +288,7 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     let mix = |full: f32, small: f32| full + (small - full) * tuck;
     let base = c.fade;
     let y = mix(16.0, 10.0);
-    claude_mark(c, state, mix(24.0, 34.0), mix(16.0, 9.5), mix(1.0, 0.65));
+    ai_mark(c, state, mix(24.0, 34.0), mix(16.0, 9.5), mix(1.0, 0.65));
     c.text(mix(66.0, 65.5), y, mix(13.0, 11.5), 600, mix(1.0, 0.95), 1, &clock());
     // what only the full bar has room for fades out early, what only the small one says fades in late
     let long = base * (1.0 - tuck * 2.5).max(0.0);
@@ -309,24 +355,36 @@ pub fn open(c: &mut Canvas, state: &State) {
     // header: time, date, and which page this is
     enter(c, state, base, 0);
     c.text(18.0, 25.0, 22.0, 600, 1.0, 0, &clock());
-    c.text(90.0, 27.0, 12.0, 400, 0.6, 0, &date());
-    tinted(c, accent, |c| c.text(366.0, 27.0, 10.5, 600, 0.9, 2, &state.preset.name().to_uppercase()));
+    // with the saver chip there too, the long date has no room
+    c.text(90.0, 27.0, 12.0, 400, 0.6, 0, &if state.saver_showing() { short_date() } else { date() });
+    let page = if state.settings { "Settings" } else { state.preset.name() };
+    tinted(c, accent, |c| c.text(338.0, 27.0, 10.5, 600, 0.9, 2, &page.to_uppercase()));
     if state.saver_showing() {
         // on every page: a solid lime chip
-        c.rect(234.0, 17.0, 60.0, 20.0, 10.0, LIME, 1.0);
-        leaf(c, 244.0, 27.0, 5.5, INK, LIME);
-        tinted(c, INK, |c| c.text(253.0, 26.5, 11.0, 600, 1.0, 0, "Saver"));
+        c.rect(204.0, 17.0, 60.0, 20.0, 10.0, LIME, 1.0);
+        leaf(c, 214.0, 27.0, 5.5, INK, LIME);
+        tinted(c, INK, |c| c.text(223.0, 26.5, 11.0, 600, 1.0, 0, "Saver"));
     }
     theme_button(c, state);
     close_button(c, state);
+    gear_button(c, state);
 
+    if state.settings {
+        enter(c, state, base, 1);
+        settings(c, state);
+        enter(c, state, base, 2);
+        bottom_bar(c, state);
+        c.fade = base;
+        c.shift_y = 0.0;
+        return;
+    }
     match state.preset {
         Preset::Balanced => {
             enter(c, state, base, 1);
             music(c, state, 48.0, music_height(Preset::Balanced));
             enter(c, state, base, 2);
             bible_card(c, state, 12.0, 142.0, 416.0, 66.0);
-            rings(c, state, base, 3, 218.0, 72.0, &[claude_usage(state), cpu(state), battery(state)]);
+            rings(c, state, base, 3, 218.0, 72.0, &[if state.claude_on() { claude_usage(state) } else { Ring::real("RAM", state.stats.ram) }, cpu(state), battery(state)]);
             saver_switch(c, state);
         }
         Preset::School => {
@@ -348,6 +406,7 @@ pub fn open(c: &mut Canvas, state: &State) {
             enter(c, state, base, 5);
             restart_popup(c, state);
         }
+        #[cfg(feature = "play")]
         Preset::Play => play(c, state, base),
         Preset::Create => create(c, state, base),
     }
@@ -360,15 +419,16 @@ pub fn open(c: &mut Canvas, state: &State) {
 
 fn bottom_bar(c: &mut Canvas, state: &State) {
     volume(c, state);
-    let (words, tone, weight) = match state.claude {
+    let (words, tone, weight) = match state.status() {
+        Status::Open => ("Open", WHITE, 400),
         Status::Working => ("Working", WHITE, 400),
         Status::Done => ("Done", GREEN, 600),
         Status::NeedsYou => ("Needs you", YELLOW, 600),
         Status::Closed => ("Closed", WHITE, 400),
     };
-    let loud = if state.claude == Status::Closed { 0.4 } else { 0.9 };
+    let loud = if state.status() == Status::Closed { 0.4 } else { 0.9 };
     tinted(c, tone, |c| c.text(422.0, BUTTON_Y, 11.0, weight, loud, 2, words));
-    claude_mark(c, state, 350.0, BUTTON_Y, 1.0);
+    ai_mark(c, state, 350.0, BUTTON_Y, 1.0);
 
     // the pages as one switch: a glass track, and a chip in the page's colour that slides across
     let (left, right) = (button_x(0) - 18.0, button_x(Preset::ALL.len() - 1) + 18.0);
@@ -391,7 +451,8 @@ fn bottom_bar(c: &mut Canvas, state: &State) {
 }
 
 fn button_x(i: usize) -> f32 {
-    172.0 + 36.0 * i as f32
+    // fewer pages are spread a little wider, over the same stretch
+    172.0 + 144.0 / (Preset::ALL.len() - 1) as f32 * i as f32
 }
 
 /// A page's icon. `hole` paints the details on the gamepad.
@@ -404,6 +465,7 @@ fn icon(c: &mut Canvas, preset: Preset, x: f32, y: f32, ink: Rgb, alpha: f32, ho
             c.rect(x - 4.8, y - 2.0, 1.6, 5.0, 0.5, hole, deep);
             c.circle(x + 4.5, y + 0.5, 1.7, hole, deep);
         }
+        #[cfg(feature = "play")]
         Preset::Play => {
             // a game cartridge
             let deep = if hole == INK { 0.75 } else { 1.0 };
@@ -435,7 +497,7 @@ fn icon(c: &mut Canvas, preset: Preset, x: f32, y: f32, ink: Rgb, alpha: f32, ho
 
 /// Where the music card's buttons sit in each page: the middle of its `music(...)` call.
 fn music_button_y(preset: Preset) -> Option<f32> {
-    match preset { Preset::Balanced => Some(90.0), Preset::School => Some(266.0),Preset::Gaming => Some(269.0), Preset::Play | Preset::Create => None }
+    match preset { Preset::Balanced => Some(90.0), Preset::School => Some(266.0),Preset::Gaming => Some(269.0), _ => None }
 }
 
 /// How tall this page's music card is.
@@ -1098,168 +1160,11 @@ fn restart_click(state: &mut State, x: f32, y: f32) -> bool {
     hit
 }
 
-// ---- the Play page: the emulator and the controllers ----
-
-const DRIVE_Y: f32 = 48.0;
-const DRIVE_H: f32 = 66.0;
-const PADS_Y: f32 = 122.0;
-const PADS_H: f32 = 166.0;
-const MINE_Y: f32 = PADS_Y + 26.0;
-const MINE_H: f32 = 48.0;
-const PAD_ROW: f32 = 24.0;
-
-fn pad_row_y(i: usize) -> f32 {
-    PADS_Y + 82.0 + i as f32 * PAD_ROW
-}
-
-fn play(c: &mut Canvas, state: &State, base: f32) {
-    let e = &state.emu;
-    let accent = state.preset.accent();
-
-    // the drive: where the emulator is, and a click starts it
-    enter(c, state, base, 1);
-    let found = e.drive.as_ref();
-    let hover = if found.is_some() { lit(state, 12.0, DRIVE_Y, 416.0, DRIVE_H) } else { 0.0 };
-    c.glass_lit(12.0, DRIVE_Y, 416.0, DRIVE_H, 16.0, hover);
-    let mid = DRIVE_Y + DRIVE_H / 2.0;
-    drive_glyph(c, 44.0, mid, if found.is_some() { accent } else { WHITE }, found.is_some());
-    let (title, words) = match found {
-        Some(d) => {
-            let place = if d.label.is_empty() { format!("Drive {}:", d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
-            let words = match (&d.exe, e.starting()) {
-                (Some(_), true) => format!("{place}  \u{00B7}  starting\u{2026}"),
-                (Some(_), false) => format!("{place}  \u{00B7}  click to play"),
-                (None, _) => format!("{place}  \u{00B7}  run from source, click to open it"),
-            };
-            (crate::emu::name().unwrap_or("Emulator").to_string(), words)
-        }
-        None if crate::emu::name().is_none() => ("No emulator set up".into(), "Name yours in Documents\\Island\\emulator.txt".into()),
-        None if !e.looked => (format!("Looking for {}\u{2026}", crate::emu::name().unwrap_or("it")), "Checking your drives".into()),
-        None => ("Plug in your emulation drive".into(), format!("{} isn\u{2019}t on any drive right now", crate::emu::name().unwrap_or("It"))),
-    };
-    c.text_in(76.0, mid - 8.0, 14.0, 600, if found.is_some() { 1.0 } else { 0.8 }, 300.0, &title);
-    c.text_in(76.0, mid + 10.0, 11.0, 400, 0.55, 300.0, &words);
-    if found.is_some() {
-        arrow(c, 400.0 + hover * 3.0, mid, hover);
-    }
-
-    // the controllers: yours first, then any others that could join in
-    enter(c, state, base, 2);
-    c.tile(12.0, PADS_Y, 416.0, PADS_H);
-    c.text(26.0, PADS_Y + 14.0, 8.5, 600, 0.4, 0, "CONTROLLERS");
-    let count = match e.pads.len() {
-        0 => "none plugged in".to_string(),
-        n => format!("{n} connected"),
-    };
-    c.text(414.0, PADS_Y + 14.0, 9.5, 400, 0.45, 2, &count);
-
-    let my = e.my_pad();
-    let my_mid = MINE_Y + MINE_H / 2.0;
-    let missing = my.is_none() && (e.has_mine() || e.pads.is_empty());
-    let hover = if missing { lit(state, 18.0, MINE_Y, 404.0, MINE_H) } else { 0.0 };
-    c.rect(18.0, MINE_Y, 404.0, MINE_H, 12.0, WHITE, 0.06 + 0.06 * hover);
-    let (glyph_tone, glyph_alpha) = if my.is_some() { (accent, 1.0) } else { (WHITE, 0.4) };
-    c.rect(28.0, my_mid - 16.0, 32.0, 32.0, 9.0, glyph_tone, 0.16);
-    icon(c, Preset::Gaming, 44.0, my_mid, glyph_tone, glyph_alpha, INK);
-    let (title, words, tone): (String, String, Option<Rgb>) = match (my, e.mine_name()) {
-        (Some(p), _) => {
-            // with a twin plugged in too, yours is the one plugged in first
-            let first = if e.has_twin() { "plugged in first" } else { "Your controller" };
-            let mut parts = vec![first.to_string(), if p.bluetooth { "Bluetooth".into() } else if p.wired { "cable".into() } else { "connected".into() }];
-            if let Some(level) = p.battery.filter(|_| !p.wired) {
-                parts.push(["battery empty", "battery low", "battery half", "battery full"][level.min(3) as usize].into());
-            }
-            (p.name.clone(), parts.join("  \u{00B7}  "), None)
-        }
-        // its dongle is plugged in with nothing on it: the controller only needs turning on
-        (None, Some(name)) if !e.receivers.is_empty() => (name.to_string(), format!("{} plugged in \u{00B7} turn your controller on", e.receivers[0]), Some(YELLOW)),
-        (None, Some(name)) => (
-            name.to_string(),
-            "Not connected \u{00B7} press its home button, or click for Bluetooth".into(),
-            Some(YELLOW),
-        ),
-        (None, None) if e.pads.is_empty() && !e.receivers.is_empty() => ("No controller yet".into(), format!("{} plugged in \u{00B7} turn your controller on", e.receivers[0]), None),
-        (None, None) if e.pads.is_empty() => ("No controller yet".into(), "Turn yours on or plug it in \u{00B7} click for Bluetooth".into(), None),
-        (None, None) => ("Which one is yours?".into(), "Click your controller below to remember it".into(), None),
-    };
-    c.text_in(72.0, my_mid - 8.0, 13.0, 600, if my.is_some() { 1.0 } else { 0.8 }, 300.0, &title);
-    match tone {
-        Some(t) => tinted(c, t, |c| c.text_in(72.0, my_mid + 9.0, 10.5, 400, 0.85, 300.0, &words)),
-        None => c.text_in(72.0, my_mid + 9.0, 10.5, 400, 0.55, 300.0, &words),
-    }
-    if my.is_some() {
-        c.circle(404.0, my_mid, 6.0, GREEN, 0.2);
-        c.circle(404.0, my_mid, 3.0, GREEN, 1.0);
-    } else if missing {
-        arrow(c, 398.0 + hover * 3.0, my_mid, hover);
-    }
-
-    let others = e.others();
-    let heading = if !e.has_mine() { "PLUGGED IN" } else { "MORE PLAYERS" };
-    if !(others.is_empty() && !e.has_mine()) {
-        c.text(26.0, PADS_Y + 80.0 - 4.0, 8.5, 600, 0.35, 0, heading);
-    }
-    if others.is_empty() {
-        let words = if e.has_mine() { "No other controllers \u{2014} connect one for player 2" } else { "" };
-        c.text(220.0, pad_row_y(0) + PAD_ROW / 2.0 + 14.0, 11.0, 400, 0.45, 1, words);
-    }
-    // unless yours is surely here (by Bluetooth), the one clicked is yours too: the same
-    // controller connected another way
-    let pick = if e.has_mine() && !e.picks_replace() { "this is mine too" } else { "make this mine" };
-    for (i, pad) in others.into_iter().take(3).enumerate() {
-        let y = pad_row_y(i) + 4.0;
-        let mid = y + PAD_ROW / 2.0;
-        let hover = lit(state, 16.0, y, 408.0, PAD_ROW);
-        if hover > 0.0 {
-            c.rect(18.0, y + 1.0, 404.0, PAD_ROW - 2.0, 8.0, WHITE, 0.08);
-        }
-        c.circle(30.0, mid, 3.0, accent, 0.85);
-        c.text_in(42.0, mid, 11.5, 600, 0.92, 240.0, &pad.name);
-        let how = if hover > 0.0 { pick } else if pad.bluetooth { "Bluetooth" } else { "connected" };
-        if hover > 0.0 {
-            tinted(c, accent, |c| c.text(414.0, mid, 10.5, 600, 0.95, 2, how));
-        } else {
-            c.text(414.0, mid, 10.0, 400, 0.45, 2, how);
-        }
-    }
-}
-
-/// A drive: a flat box with a light, in the page's colour once the emulator is found on it.
-fn drive_glyph(c: &mut Canvas, x: f32, y: f32, tone: Rgb, found: bool) {
-    c.rect(x - 22.0, y - 22.0, 44.0, 44.0, 10.0, tone, 0.16);
-    c.rect(x - 13.0, y - 8.0, 26.0, 16.0, 4.0, tone, if found { 0.9 } else { 0.4 });
-    c.rect(x - 9.0, y - 1.0, 10.0, 2.0, 1.0, INK, 0.5);
-    c.circle(x + 7.5, y, 2.0, if found { GREEN } else { INK }, if found { 1.0 } else { 0.5 });
-}
-
-/// The Play page: the drive starts the emulator; a missing controller opens Bluetooth; another
-/// controller's row makes it yours.
-fn play_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
-    if !(12.0..=428.0).contains(&x) {
-        return None;
-    }
-    if (DRIVE_Y..=DRIVE_Y + DRIVE_H).contains(&y) {
-        state.emu.launch();
-        return Some(Command::Wake);
-    }
-    if (MINE_Y..=MINE_Y + MINE_H).contains(&y) {
-        let e = &state.emu;
-        if e.my_pad().is_none() && (e.has_mine() || e.pads.is_empty()) {
-            emu::bluetooth();
-            return Some(Command::Wake);
-        }
-        return None;
-    }
-    let others: Vec<(String, String)> = state.emu.others().iter().take(3).map(|p| (p.key(), p.name.clone())).collect();
-    for (i, (key, name)) in others.into_iter().enumerate() {
-        let top = pad_row_y(i) + 4.0;
-        if (top..=top + PAD_ROW).contains(&y) {
-            state.emu.make_mine(key, name);
-            return Some(Command::Wake);
-        }
-    }
-    None
-}
+// The personal page, only in builds made with "--features play".
+#[cfg(feature = "play")]
+mod play_page;
+#[cfg(feature = "play")]
+use play_page::{play, play_click};
 
 // ---- the Create page: GitHub and Claude ----
 
@@ -1352,19 +1257,28 @@ fn create(c: &mut Canvas, state: &State, base: f32) {
         c.text(204.0, y, 10.0, 400, 0.45, 2, &github::ago(repo.pushed));
     }
 
-    // lower right: Claude, its sessions and how much of the plan is used
+    // lower right: the AI tools, what they are doing, and how much of Claude's plan is used
     enter(c, state, base, 6);
     let x = 224.0;
     c.tile(x, LOWER_Y, 204.0, LOWER_H);
-    claude_mark(c, state, x + 20.0, LOWER_Y + 18.0, 1.0);
-    c.text(x + 36.0, LOWER_Y + 18.0, 12.5, 600, 1.0, 0, "Claude");
+    ai_mark(c, state, x + 20.0, LOWER_Y + 18.0, 1.0);
+    let lead = ai::lead(&state.tools);
+    c.text_in(x + 36.0, LOWER_Y + 18.0, 12.5, 600, 1.0, 70.0, lead.map_or("No AI tools on", |t| t.name.as_str()));
     let usage = state.usage.reading;
     let five = usage.and_then(|r| r.five_hours).filter(|_| usage.is_some_and(|r| r.minutes_old < 300));
     let week = usage.and_then(|r| r.week);
-    c.text(x + 192.0, LOWER_Y + 18.0, 10.0, 400, 0.55, 2, &format!("5h {}  \u{00B7}  wk {}", percent(five), percent(week)));
-    let [working, needs, done] = state.sessions;
+    // plan usage is only known for Claude, so it goes unsaid while another tool is shown
+    let plan = lead.is_some_and(|t| t.is_claude());
+    if plan {
+        c.text(x + 192.0, LOWER_Y + 18.0, 10.0, 400, 0.55, 2, &format!("5h {}  \u{00B7}  wk {}", percent(five), percent(week)));
+    }
+    let mut counts = [0; 3];
+    for tool in state.tools.iter().filter(|t| t.on) {
+        (0..3).for_each(|i| counts[i] += tool.counts[i]);
+    }
+    let [working, needs, done] = counts;
     if working + needs + done == 0 {
-        c.text(x + 16.0, LOWER_Y + 38.0, 10.5, 400, 0.45, 0, "No sessions running");
+        c.text(x + 16.0, LOWER_Y + 38.0, 10.5, 400, 0.45, 0, if state.status() == Status::Closed { "Nothing running" } else { "Open" });
     } else {
         let parts = [(working, "working", ORANGE), (needs, "waiting", YELLOW), (done, "done", GREEN)];
         for (slot, (n, word, tone)) in parts.into_iter().enumerate() {
@@ -1378,6 +1292,9 @@ fn create(c: &mut Canvas, state: &State, base: f32) {
         }
     }
     // the 5-hour use as a thin bar along the bottom, in Claude's colour (yellow/red near the limit)
+    if !plan {
+        return;
+    }
     let used = five.unwrap_or(0.0).clamp(0.0, 1.0) * grow(state, 6);
     let tone = if used >= 0.9 { RED } else if used >= 0.75 { YELLOW } else { ORANGE };
     c.rect(x + 16.0, LOWER_Y + 51.0, 172.0, 3.0, 1.5, WHITE, 0.12);
@@ -1402,27 +1319,27 @@ fn kind_mark(c: &mut Canvas, item: &github::Item, x: f32, y: f32) {
     }
 }
 
-// ---- Claude's mark ----
+// ---- the AI tools' marks ----
 
-/// The Claude logo in its orange. Turning = working, green tick = done,
-/// yellow ! with a pulse = waiting for you, faint white = not running.
-fn claude_mark(c: &mut Canvas, state: &State, x: f32, y: f32, k: f32) {
-    const RAYS: [f32; 11] = [1.0, 0.72, 0.94, 0.78, 1.0, 0.7, 0.9, 0.82, 0.96, 0.74, 0.88];
-    let working = state.claude == Status::Working;
-    let turn = if working { state.spin * 1.8 } else { 0.0 };
-    let size = k * if working { 8.5 + (state.spin * 4.0).sin() * 0.7 } else { 8.5 };
-    let (tone, strength) = if state.claude == Status::Closed { (WHITE, 0.3) } else { (ORANGE, 1.0) };
-    if state.claude == Status::NeedsYou {
+/// Dark in both themes, unlike a grey, which the light theme flips.
+const EYES: Rgb = (0x2C, 0x14, 0x0A);
+
+/// The tool that matters most: Claude's mascot, or a badge with another tool's first letter.
+/// Moving = working, green tick = done, yellow ! with a pulse = waiting for you,
+/// plain = open, faint white = not running. Nothing when every tool is switched off.
+fn ai_mark(c: &mut Canvas, state: &State, x: f32, y: f32, k: f32) {
+    let Some(tool) = ai::lead(&state.tools) else { return };
+    if tool.status == Status::NeedsYou {
         let pulse = 0.5 + 0.5 * (state.t * 5.0).sin();
         c.circle(x, y, (11.0 + pulse * 3.0) * k, YELLOW, 0.10 + 0.12 * pulse);
     }
-    for (i, length) in RAYS.into_iter().enumerate() {
-        let angle = turn + i as f32 / RAYS.len() as f32 * std::f32::consts::TAU;
-        let (dx, dy) = (angle.cos(), angle.sin());
-        c.line((x + dx * 1.2 * k, y + dy * 1.2 * k), (x + dx * size * length, y + dy * size * length), 1.9 * k, tone, strength);
+    if tool.is_claude() {
+        mascot(c, tool.status, state.spin, state.t, x, y, k);
+    } else {
+        monogram(c, tool, state.spin, x, y, k);
     }
     let (bx, by) = (x + 7.5 * k, y + 6.0 * k);
-    match state.claude {
+    match tool.status {
         Status::Done => {
             c.circle(bx, by, 5.5 * k, GREEN, 1.0);
             c.line((bx - 2.8 * k, by), (bx - 0.8 * k, by + 2.2 * k), 1.5 * k, INK, 1.0);
@@ -1434,6 +1351,153 @@ fn claude_mark(c: &mut Canvas, state: &State, x: f32, y: f32, k: f32) {
             c.circle(bx, by + 2.9 * k, k, INK, 1.0);
         }
         _ => {}
+    }
+}
+
+/// A small blocky creature: a body with two eyes, an arm at each side and four legs. It walks
+/// and bobs while working and raises its arms when it needs you. Its blocks sit on whole
+/// screen pixels, so no seams show between them.
+fn mascot(c: &mut Canvas, status: Status, spin: f32, t: f32, x: f32, y: f32, k: f32) {
+    let s = c.scale;
+    let snap = |v: f32| (v * s).round() / s;
+    let u = (1.8 * k * s).round().max(1.0) / s;
+    let (tone, strength) = if status == Status::Closed { (WHITE, 0.3) } else { (ORANGE, 1.0) };
+    let working = status == Status::Working;
+    let step = working && (spin * 4.0) as i32 % 2 == 0;
+    let hop = if step || (status == Status::NeedsYou && (t * 3.0).sin() > 0.3) { u * 0.5 } else { 0.0 };
+    let (left, top) = (snap(x - 5.0 * u), snap(y - 3.5 * u - hop));
+    let mut block = |bx: f32, by: f32, w: f32, h: f32, rgb: Rgb, alpha: f32| {
+        let (x0, y0) = (snap(left + bx * u), snap(top + by * u));
+        c.rect(x0, y0, snap(left + (bx + w) * u) - x0, snap(top + (by + h) * u) - y0, 0.0, rgb, alpha);
+    };
+    block(1.0, 0.0, 8.0, 5.0, tone, strength);
+    let arms = if status == Status::NeedsYou { 0.5 } else { 2.0 };
+    block(0.0, arms, 1.0, 1.5, tone, strength);
+    block(9.0, arms, 1.0, 1.5, tone, strength);
+    for (i, leg) in [1.5, 3.5, 5.5, 7.5].into_iter().enumerate() {
+        let lifted = working && (i % 2 == 0) == step;
+        block(leg, 5.0, 1.0, if lifted { 1.0 } else { 2.0 }, tone, strength);
+    }
+    let blink = working && spin % 2.6 < 0.2;
+    let eye = if blink { 0.5 } else { 1.5 };
+    block(2.5, 2.75 - eye, 1.0, eye, EYES, 0.9);
+    block(6.5, 2.75 - eye, 1.0, eye, EYES, 0.9);
+}
+
+/// Any other tool: its first letter in its colour, with a dot going round while it works.
+fn monogram(c: &mut Canvas, tool: &Tool, spin: f32, x: f32, y: f32, k: f32) {
+    let (tone, strength) = if tool.status == Status::Closed { (WHITE, 0.3) } else { (tool.tone, 1.0) };
+    c.circle(x, y, 8.5 * k, tone, 0.22 * strength);
+    let letter = tool.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+    tinted(c, tone, |c| c.text(x, y - 0.5 * k, 11.0 * k, 600, strength, 1, &letter));
+    if tool.status == Status::Working {
+        let (sin, cos) = (spin * 3.5).sin_cos();
+        c.circle(x + cos * 8.5 * k, y + sin * 8.5 * k, 2.2 * k, tone, 1.0);
+    }
+}
+
+// ---- settings: which AI tools to detect ----
+
+const GEAR: (f32, f32) = (358.0, 26.0);
+const SETTINGS: (f32, f32, f32, f32) = (12.0, 48.0, 416.0, 240.0);
+const CELLS: usize = 12; // two columns of six
+const ADD: (f32, f32, f32, f32) = (24.0, 258.0, 150.0, 24.0);
+const MORE: (f32, f32, f32, f32) = (336.0, 258.0, 80.0, 24.0);
+
+fn inside((left, top, w, h): (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    (left..=left + w).contains(&x) && (top..=top + h).contains(&y)
+}
+
+/// Where the i-th switch of a page is.
+fn cell(i: usize) -> (f32, f32, f32, f32) {
+    (18.0 + (i % 2) as f32 * 204.0, 72.0 + (i / 2) as f32 * 30.0, 200.0, 28.0)
+}
+
+fn settings_pages(state: &State) -> usize {
+    state.tools.len().div_ceil(CELLS).max(1)
+}
+
+fn settings(c: &mut Canvas, state: &State) {
+    let (x, y, w, h) = SETTINGS;
+    let accent = state.preset.accent();
+    c.tile(x, y, w, h);
+    c.text(26.0, y + 14.0, 8.5, 600, 0.4, 0, "AI TOOLS TO DETECT");
+    let on = state.tools.iter().filter(|t| t.on).count();
+    c.text(414.0, y + 14.0, 9.5, 400, 0.45, 2, &format!("{on} of {} on", state.tools.len()));
+    if state.tools.is_empty() {
+        c.text(220.0, 160.0, 12.0, 400, 0.55, 1, "Looking\u{2026}");
+    }
+    let page = state.settings_page.min(settings_pages(state) - 1);
+    for (i, tool) in state.tools.iter().skip(page * CELLS).take(CELLS).enumerate() {
+        let (x, y, w, h) = cell(i);
+        let mid = y + h / 2.0;
+        c.rect(x, y, w, h, 9.0, WHITE, 0.03 + 0.07 * lit(state, x, y, w, h));
+        let shown = if tool.on { tool.status } else { Status::Closed };
+        let calm = if shown == Status::Closed { Status::Closed } else { Status::Open };
+        if tool.is_claude() {
+            mascot(c, calm, 0.0, 0.0, x + 17.0, mid, 0.8);
+        } else {
+            monogram(c, &Tool { status: calm, ..tool.clone() }, 0.0, x + 17.0, mid, 0.95);
+        }
+        c.text_in(x + 34.0, mid, 12.0, 600, if tool.on { 1.0 } else { 0.5 }, 66.0, &tool.name);
+        let (words, tone) = match shown {
+            _ if !tool.on => ("Off", WHITE),
+            Status::Closed => ("Closed", WHITE),
+            Status::Open => ("Open", WHITE),
+            Status::Done => ("Done", GREEN),
+            Status::Working => ("Working", ORANGE),
+            Status::NeedsYou => ("Needs you", YELLOW),
+        };
+        tinted(c, tone, |c| c.text(x + 160.0, mid, 10.0, 400, if tone == WHITE { 0.45 } else { 0.95 }, 2, words));
+        c.rect(x + 166.0, mid - 7.5, 27.0, 15.0, 7.5, if tool.on { accent } else { WHITE }, if tool.on { 0.9 } else { 0.18 });
+        c.circle(x + if tool.on { 185.5 } else { 173.5 }, mid, 5.5, if tool.on { INK } else { WHITE }, 0.85);
+    }
+    let mut button = |(x, y, w, h): (f32, f32, f32, f32), words: &str| {
+        c.rect(x, y, w, h, h / 2.0, WHITE, 0.10 + 0.10 * lit(state, x, y, w, h));
+        c.text(x + w / 2.0, y + h / 2.0, 11.0, 600, 0.9, 1, words);
+    };
+    button(ADD, "+ Add another tool");
+    if settings_pages(state) > 1 {
+        button(MORE, &format!("More  {}/{}", page + 1, settings_pages(state)));
+    }
+}
+
+fn settings_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
+    if inside(ADD, x, y) {
+        ai::edit();
+        return Some(Command::Wake);
+    }
+    let pages = settings_pages(state);
+    let page = state.settings_page.min(pages - 1);
+    if pages > 1 && inside(MORE, x, y) {
+        state.settings_page = (page + 1) % pages;
+        return Some(Command::Wake);
+    }
+    let i = (0..CELLS).find(|&i| inside(cell(i), x, y))?;
+    let tool = state.tools.get_mut(page * CELLS + i)?;
+    tool.on = !tool.on;
+    let (name, on) = (tool.name.clone(), tool.on);
+    ai::switch(&name, on);
+    state.switched.retain(|s| s.0 != name);
+    state.switched.push((name, on, Instant::now()));
+    Some(Command::Wake)
+}
+
+/// A gear that turns the settings page on and off.
+fn gear_button(c: &mut Canvas, state: &State) {
+    let (x, y) = GEAR;
+    let hover = lit(state, x - 12.0, y - 12.0, 24.0, 24.0);
+    let tone = if state.settings { state.preset.accent() } else { WHITE };
+    c.circle(x, y, 11.0, tone, 0.08 + 0.08 * hover + if state.settings { 0.12 } else { 0.0 });
+    let alpha = 0.6 + 0.35 * hover;
+    for i in 0..8 {
+        let (s, k) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        c.line((x + k * 5.0, y + s * 5.0), (x + k * 6.4, y + s * 6.4), 2.0, tone, alpha);
+    }
+    for i in 0..24 {
+        let at = |i: i32| (i as f32 * std::f32::consts::TAU / 24.0).sin_cos();
+        let (a, b) = (at(i), at(i + 1));
+        c.line((x + a.1 * 3.6, y + a.0 * 3.6), (x + b.1 * 3.6, y + b.0 * 3.6), 2.0, tone, alpha);
     }
 }
 
@@ -1451,9 +1515,15 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
         theme::remember(state.light);
         return Some(Command::Wake);
     }
+    if (x - GEAR.0).hypot(y - GEAR.1) <= 13.0 {
+        state.settings = !state.settings;
+        (state.settings_page, state.from, state.intro) = (0, state.preset, 0.0);
+        return Some(Command::Wake);
+    }
     for (i, preset) in Preset::ALL.into_iter().enumerate() {
         if (x - button_x(i)).hypot(y - BUTTON_Y) <= 18.0 {
-            if preset != state.preset {
+            if preset != state.preset || state.settings {
+                state.settings = false;
                 state.from = state.preset;
                 state.preset = preset;
                 state.intro = 0.0; // the new page's cards come in
@@ -1471,6 +1541,9 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
             return Some(Command::Volume(level));
         }
     }
+    if state.settings {
+        return settings_click(state, x, y); // the cards underneath are not there
+    }
     if saver_click(state, x, y) {
         return Some(Command::Wake);
     }
@@ -1484,6 +1557,7 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
     if state.preset == Preset::Create {
         return create_click(state, x, y);
     }
+    #[cfg(feature = "play")]
     if state.preset == Preset::Play {
         return play_click(state, x, y);
     }
@@ -1596,5 +1670,32 @@ mod theme {
             }
             let _ = std::fs::write(f, if light { "light" } else { "dark" });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_switch_saves_and_an_older_look_does_not_undo_it() {
+        let home = std::env::temp_dir().join(format!("island-test-{}", std::process::id()));
+        std::env::set_var("USERPROFILE", &home); // nothing of yours is touched
+        let before = ai::look_now();
+        let mut state = State::new(Preset::Balanced);
+        state.take_tools(before.clone());
+        click(&mut state, GEAR.0, GEAR.1);
+        assert!(state.settings);
+        let (x, y, w, h) = cell(1);
+        click(&mut state, x + w - 10.0, y + h / 2.0);
+        assert!(!state.tools[1].on);
+        state.take_tools(before);
+        assert!(!state.tools[1].on);
+        assert!(!ai::look_now()[1].on); // read back from the file
+        click(&mut state, x + 5.0, y + 5.0);
+        assert!(state.tools[1].on && ai::look_now()[1].on);
+        click(&mut state, button_x(0), BUTTON_Y);
+        assert!(!state.settings && state.preset == Preset::ALL[0]);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

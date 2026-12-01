@@ -55,3 +55,7 @@ a picture, pretending the PC has been on for 10 hours:
 ```powershell
 target\release\island.exe --picture out.bmp --open --preset gaming --uptime-hours 10
 ```
+
+## License
+
+[zlib](LICENSE): use it, change it and share it freely, but do not claim you made the original.

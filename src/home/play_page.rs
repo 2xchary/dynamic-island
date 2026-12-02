@@ -5,13 +5,13 @@ use super::*;
 const DRIVE_Y: f32 = 48.0;
 const DRIVE_H: f32 = 66.0;
 const PADS_Y: f32 = 122.0;
-const PADS_H: f32 = 166.0;
+const PADS_H: f32 = 172.0;
 const MINE_Y: f32 = PADS_Y + 26.0;
 const MINE_H: f32 = 48.0;
 const PAD_ROW: f32 = 24.0;
 
 fn pad_row_y(i: usize) -> f32 {
-    PADS_Y + 82.0 + i as f32 * PAD_ROW
+    PADS_Y + 92.0 + i as f32 * PAD_ROW
 }
 
 pub fn play(c: &mut Canvas, state: &State, base: f32) {
@@ -22,16 +22,17 @@ pub fn play(c: &mut Canvas, state: &State, base: f32) {
     enter(c, state, base, 1);
     let found = e.drive.as_ref();
     let hover = if found.is_some() { lit(state, 12.0, DRIVE_Y, 416.0, DRIVE_H) } else { 0.0 };
-    c.glass_lit(12.0, DRIVE_Y, 416.0, DRIVE_H, 16.0, hover);
+    c.hollow(12.0, DRIVE_Y, 416.0, DRIVE_H, 18.0);
+    c.rect(12.0, DRIVE_Y, 416.0, DRIVE_H, 18.0, WHITE, 0.06 * hover);
     let mid = DRIVE_Y + DRIVE_H / 2.0;
     drive_glyph(c, 44.0, mid, if found.is_some() { accent } else { WHITE }, found.is_some());
     let (title, words) = match found {
         Some(d) => {
             let place = if d.label.is_empty() { format!("Drive {}:", d.letter) } else { format!("{} ({}:)", d.label, d.letter) };
             let words = match (&d.exe, e.starting()) {
-                (Some(_), true) => format!("{place}  \u{00B7}  starting\u{2026}"),
-                (Some(_), false) => format!("{place}  \u{00B7}  click to play"),
-                (None, _) => format!("{place}  \u{00B7}  run from source, click to open it"),
+                (Some(_), true) => format!("{place}, starting\u{2026}"),
+                (Some(_), false) => format!("{place}, click to play"),
+                (None, _) => format!("{place}, run from source, click to open it"),
             };
             (crate::emu::name().unwrap_or("Emulator").to_string(), words)
         }
@@ -47,19 +48,20 @@ pub fn play(c: &mut Canvas, state: &State, base: f32) {
 
     // the controllers: yours first, then any others that could join in
     enter(c, state, base, 2);
-    c.tile(12.0, PADS_Y, 416.0, PADS_H);
-    c.text(26.0, PADS_Y + 14.0, 8.5, 600, 0.4, 0, "CONTROLLERS");
+    // no card: only the controller rows are carved in
+    c.text(26.0, PADS_Y + 14.0, 11.0, 600, 0.7, 0, "Controllers");
     let count = match e.pads.len() {
         0 => "none plugged in".to_string(),
         n => format!("{n} connected"),
     };
-    c.text(414.0, PADS_Y + 14.0, 9.5, 400, 0.45, 2, &count);
+    c.text(414.0, PADS_Y + 14.0, 11.0, 400, 0.55, 2, &count);
 
     let my = e.my_pad();
     let my_mid = MINE_Y + MINE_H / 2.0;
     let missing = my.is_none() && (e.has_mine() || e.pads.is_empty());
     let hover = if missing { lit(state, 18.0, MINE_Y, 404.0, MINE_H) } else { 0.0 };
-    c.rect(18.0, MINE_Y, 404.0, MINE_H, 12.0, WHITE, 0.06 + 0.06 * hover);
+    c.hollow(18.0, MINE_Y, 404.0, MINE_H, 14.0);
+    c.rect(18.0, MINE_Y, 404.0, MINE_H, 14.0, WHITE, 0.06 * hover);
     let (glyph_tone, glyph_alpha) = if my.is_some() { (accent, 1.0) } else { (WHITE, 0.4) };
     c.rect(28.0, my_mid - 16.0, 32.0, 32.0, 9.0, glyph_tone, 0.16);
     icon(c, Preset::Gaming, 44.0, my_mid, glyph_tone, glyph_alpha, INK);
@@ -71,17 +73,17 @@ pub fn play(c: &mut Canvas, state: &State, base: f32) {
             if let Some(level) = p.battery.filter(|_| !p.wired) {
                 parts.push(["battery empty", "battery low", "battery half", "battery full"][level.min(3) as usize].into());
             }
-            (p.name.clone(), parts.join("  \u{00B7}  "), None)
+            (p.name.clone(), parts.join(", "), None)
         }
         // its dongle is plugged in with nothing on it: the controller only needs turning on
-        (None, Some(name)) if !e.receivers.is_empty() => (name.to_string(), format!("{} plugged in \u{00B7} turn your controller on", e.receivers[0]), Some(YELLOW)),
+        (None, Some(name)) if !e.receivers.is_empty() => (name.to_string(), format!("{} plugged in, turn your controller on", e.receivers[0]), Some(YELLOW)),
         (None, Some(name)) => (
             name.to_string(),
-            "Not connected \u{00B7} press its home button, or click for Bluetooth".into(),
+            "Not connected, press its home button, or click for Bluetooth".into(),
             Some(YELLOW),
         ),
-        (None, None) if e.pads.is_empty() && !e.receivers.is_empty() => ("No controller yet".into(), format!("{} plugged in \u{00B7} turn your controller on", e.receivers[0]), None),
-        (None, None) if e.pads.is_empty() => ("No controller yet".into(), "Turn yours on or plug it in \u{00B7} click for Bluetooth".into(), None),
+        (None, None) if e.pads.is_empty() && !e.receivers.is_empty() => ("No controller yet".into(), format!("{} plugged in, turn your controller on", e.receivers[0]), None),
+        (None, None) if e.pads.is_empty() => ("No controller yet".into(), "Turn yours on or plug it in, click for Bluetooth".into(), None),
         (None, None) => ("Which one is yours?".into(), "Click your controller below to remember it".into(), None),
     };
     c.text_in(72.0, my_mid - 8.0, 13.0, 600, if my.is_some() { 1.0 } else { 0.8 }, 300.0, &title);
@@ -97,12 +99,12 @@ pub fn play(c: &mut Canvas, state: &State, base: f32) {
     }
 
     let others = e.others();
-    let heading = if !e.has_mine() { "PLUGGED IN" } else { "MORE PLAYERS" };
+    let heading = if !e.has_mine() { "Plugged in" } else { "More players" };
     if !(others.is_empty() && !e.has_mine()) {
-        c.text(26.0, PADS_Y + 80.0 - 4.0, 8.5, 600, 0.35, 0, heading);
+        c.text(26.0, PADS_Y + 86.0, 11.0, 600, 0.6, 0, heading);
     }
     if others.is_empty() {
-        let words = if e.has_mine() { "No other controllers \u{2014} connect one for player 2" } else { "" };
+        let words = if e.has_mine() { "No other controllers, connect one for player 2" } else { "" };
         c.text(220.0, pad_row_y(0) + PAD_ROW / 2.0 + 14.0, 11.0, 400, 0.45, 1, words);
     }
     // unless yours is surely here (by Bluetooth), the one clicked is yours too: the same

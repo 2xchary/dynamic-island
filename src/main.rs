@@ -19,6 +19,10 @@
 //   --ai WORD          pretend the first tool is: working, done, needs, open or closed
 //   --ai-name NAME     with --ai: pretend it of this tool instead
 //   --settings         with --picture --open: the settings page
+//   --hover X,Y        with --picture --open: the mouse rests there (in the open island's units)
+//   --song T|A         with --picture: pretend this song plays
+//   --quick            with --picture: fewer readings, faster
+//   --light, --dark    with --picture: force a theme
 //   --picture FILE     draw one picture to a .bmp file without showing anything
 //                      (add --open for the open home; or --tucked, --focus, --announce for the bar)
 //   --game-print N     print the graphics load and Omen mode N times, then quit
@@ -47,6 +51,8 @@ mod github;
 mod home;
 mod hooks;
 mod json;
+mod layout;
+mod words;
 mod startup;
 mod media;
 mod screen;
@@ -300,6 +306,12 @@ impl App {
         if hover != self.state.hover {
             self.state.hover = hover;
             changed = true;
+        }
+        if self.progress > 0.0 {
+            // the hollows slide, reshape and stretch toward where the page and the mouse want them
+            changed |= self.state.move_pool(passed.min(0.05));
+        } else {
+            self.state.pool.collapse();
         }
         if self.progress > 0.0 && self.state.settling() {
             changed = true; // cards still moving in
@@ -681,7 +693,9 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
     state.usage.update();
     let mut link = Link::start();
     link.set_open(true);
-    for _ in 0..if open { 20 } else { 2 } {
+    // --quick: a few readings are enough when only the layout is being looked at
+    let readings = if std::env::args().any(|a| a == "--quick") { 3 } else if open { 20 } else { 2 };
+    for _ in 0..readings {
         state.stats.update();
         state.game.update(open && preset == Preset::Gaming);
         #[cfg(feature = "play")]
@@ -699,6 +713,23 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
     }
     if has("--announce") {
         state.saver_tick();
+    }
+    // --hover X,Y: the mouse rests there (in the open island's own units)
+    state.hover = std::env::args().skip_while(|a| a != "--hover").nth(1).and_then(|p| {
+        let (x, y) = p.split_once(',')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    });
+    // --song TITLE|ARTIST: pretend this plays, a third of the way through (to look at the layout)
+    if let Some(song) = std::env::args().skip_while(|a| a != "--song").nth(1) {
+        let (title, artist) = song.split_once('|').unwrap_or((&song, ""));
+        let ten = 10_000_000i64;
+        state.now.has_media = true;
+        state.now.playing = true;
+        (state.now.title, state.now.artist) = (title.into(), artist.into());
+        state.now.timeline = Some(media::Timeline { start: 0, end: 215 * ten, position: 70 * ten, updated: media::ticks_now(), rate: 1.0, can_seek: true });
+    }
+    if open {
+        state.settle_pool();
     }
     let tuck = if has("--tucked") { 1.0 } else { 0.0 };
     let request = std::env::args().skip_while(|a| a != "--ask").nth(1).and_then(|f| std::fs::read_to_string(f).ok());

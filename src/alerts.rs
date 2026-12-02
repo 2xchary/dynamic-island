@@ -115,15 +115,15 @@ impl Power {
             (self.plugged, self.other_since) = (Some(b.plugged), None);
             if b.plugged {
                 self.said = 100;
-                return Some(alert(1, GREEN, if b.percent >= 100 { "Plugged in, full".into() } else { format!("Plugged in \u{00B7} {}%", b.percent) }));
+                return Some(alert(1, GREEN, if b.percent >= 100 { "Plugged in, full".into() } else { format!("Plugged in, {}%", b.percent) }));
             }
             self.said = level; // the message below says the level already
-            return Some(alert(1, if level < 100 { YELLOW } else { (0xFF, 0xFF, 0xFF) }, format!("On battery \u{00B7} {}%", b.percent)));
+            return Some(alert(1, if level < 100 { YELLOW } else { (0xFF, 0xFF, 0xFF) }, format!("On battery, {}%", b.percent)));
         }
         self.other_since = None;
         if !b.plugged && level < self.said {
             self.said = level;
-            return Some(alert(4, if level <= 10 { RED } else { YELLOW }, format!("Battery low \u{00B7} {}%", b.percent)));
+            return Some(alert(4, if level <= 10 { RED } else { YELLOW }, format!("Battery low, {}%", b.percent)));
         }
         None
     }
@@ -221,8 +221,8 @@ impl Slow {
                     let top = read().into_iter().map(used).max();
                     let share = |t: u64| ((t as f64 / whole * 100.0).round() as u32).min(100);
                     found.push(alert(2, RED, match top {
-                        Some((time, name)) if share(time) >= 20 => format!("CPU {}% \u{00B7} {name}", share(time)),
-                        _ => format!("CPU {:.0}% \u{00B7} many apps", cpu * 100.0),
+                        Some((time, name)) if share(time) >= 20 => format!("CPU {}%, {name}", share(time)),
+                        _ => format!("CPU {:.0}%, many apps", cpu * 100.0),
                     }));
                 }
                 (self.cpu_quiet, self.cpu_said, self.cpu_since) = (true, Some(now), None);
@@ -237,7 +237,7 @@ impl Slow {
         } else if now.saturating_duration_since(*self.ram_since.get_or_insert(now)) >= BUSY_FOR {
             let top = read().into_iter().map(|(name, (_, memory))| (memory, name)).max();
             found.push(alert(2, RED, match top {
-                Some((memory, name)) if memory >= 1 << 30 => format!("RAM {:.1} GB \u{00B7} {name}", memory as f64 / (1u64 << 30) as f64),
+                Some((memory, name)) if memory >= 1 << 30 => format!("RAM {:.1} GB, {name}", memory as f64 / (1u64 << 30) as f64),
                 _ => format!("Memory {:.0}% full", ram * 100.0),
             }));
             (self.ram_quiet, self.ram_said, self.ram_since) = (true, Some(now), None);
@@ -364,7 +364,7 @@ mod tests {
             let cpu = if i == 5 { 0.5 } else { 0.99 }; // one dip starts the count again
             said.extend(s.look(cpu, 0.5, at(t, i as f32), read).into_iter().map(|a| (i, a.text)));
         }
-        assert_eq!(said, [(36, "CPU 50% \u{00B7} Chrome".to_string())]);
+        assert_eq!(said, [(36, "CPU 50%, Chrome".to_string())]);
     }
 
     #[test]
@@ -372,7 +372,7 @@ mod tests {
         let (mut s, t) = (Slow::default(), Instant::now());
         let read = || Apps::from([("Big".into(), (0, 3u64 << 30)), ("Small".into(), (0, 1 << 20))]);
         let said: Vec<_> = (0..100).flat_map(|i| s.look(0.1, 0.95, at(t, i as f32), read)).map(|a| a.text).collect();
-        assert_eq!(said, ["RAM 3.0 GB \u{00B7} Big"]);
+        assert_eq!(said, ["RAM 3.0 GB, Big"]);
     }
 
     #[test]

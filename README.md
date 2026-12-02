@@ -1,9 +1,11 @@
 # Dynamic Island for Windows
 
-A small frosted bar at the top centre of the screen that opens into a set of cards when the
-mouse rests on it: clock, music, volume, CPU/GPU/RAM, battery, and pages for gaming,
-school and coding. Native Rust with no crate dependencies; everything is drawn and read
-through Windows' own interfaces.
+A small frosted bar at the top centre of the screen that opens into one sheet when the
+mouse rests on it. Text sits on the sheet; only levels, lists and buttons are carved in as
+hollows that stretch under the mouse and fill as things grow: clock, music, volume,
+CPU/GPU/RAM, battery, and pages for gaming, school and coding. While Claude works, the
+footer shows one of its funny words. Native Rust with no crate dependencies; everything is
+drawn and read through Windows' own interfaces.
 
 ## Build
 
@@ -22,12 +24,10 @@ Windows locks a running program.
 Settings > Apps > Startup. To try it without that, use `island.exe --seconds 60`.
 
 ## Pages
-
-- **Gaming**: CPU graph, GPU and RAM, uptime, and a reminder to restart once Windows has been
-  up for 9 hours. "Later" puts it off for 4. The performance mode needs OMEN Gaming Hub.
-- **School**: what is due next in Canvas, and a 25-minute focus timer.
-- **Balanced**: music, rings, and a shortcut to the Life Bible app.
-  Click the battery card to show or hide when battery saver is on.
+- **Gaming**: three tall levels (processor, graphics, memory) and, once Windows has been up for 9 hours, a restart reminder with a cell for every hour. "Later" puts it off for 4. The performance mode needs OMEN Gaming Hub.
+- **School**: what is due next in Canvas (each row fills as its deadline nears), and a 25-minute focus timer.
+- **Balanced**: music, record, three levels and a shortcut to the Life Bible app.
+  Click the battery level to show or hide when battery saver is on.
   Music shows the app that is really playing; click its progress bar to jump in the song.
 - **Create**: GitHub (needs the [`gh`](https://cli.github.com) tool, signed in) and Claude
   (reads only session status and plan usage from Claude's files on your PC, unless you switch

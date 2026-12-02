@@ -178,6 +178,49 @@ impl Canvas {
         });
     }
 
+    /// A hollow carved into the sheet: a flat darker tone, a crisp 1px dark edge along the
+    /// top and a 1px light one along the bottom. Nothing soft: no gradient, glow or shadow.
+    pub fn hollow(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        if w < 2.0 || h < 2.0 {
+            return;
+        }
+        let r = r.min(w / 2.0).min(h / 2.0);
+        let (dark, fill, top, bottom) = if self.light { ((24, 24, 44), 0.07, 0.20, 0.8) } else { ((0, 0, 0), 0.26, 0.5, 0.12) };
+        self.raw = true;
+        self.rect(x, y, w, h, r, dark, fill);
+        let half = h / 2.0;
+        self.shape(x, y, w, h, dark, top, move |px, py| {
+            let edge = (round_box(px, py, x, y, w, h, r) + 0.5).abs() - 0.5;
+            edge + ((py - y) / half).max(0.0)
+        });
+        self.shape(x, y, w, h, WHITE, bottom, move |px, py| {
+            let edge = (round_box(px, py, x, y, w, h, r) + 0.5).abs() - 0.5;
+            edge + ((y + h - py) / half).max(0.0)
+        });
+        self.raw = false;
+    }
+
+    /// A level in a hollow: a flat fill (about a quarter strength) with a solid 2px line at
+    /// its edge, clipped to the hollow's shape. `part` 0..1; `up` fills from the bottom,
+    /// otherwise from the left.
+    pub fn level(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, part: f32, up: bool, rgb: Rgb, alpha: f32) {
+        self.level_from(x, y, w, h, r, part, up, rgb, alpha, f32::MIN);
+    }
+
+    /// Like `level`, but the edge line starts at `from` (so it can stop short of text): for a level
+    /// that rises, at that x; for one that fills sideways, at that y.
+    pub fn level_from(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, part: f32, up: bool, rgb: Rgb, alpha: f32, from: f32) {
+        let part = part.clamp(0.0, 1.0);
+        if part <= 0.003 || w < 2.0 || h < 2.0 {
+            return;
+        }
+        let r = r.min(w / 2.0).min(h / 2.0);
+        let line = if up { y + h * (1.0 - part) } else { x + w * part };
+        let along = move |px: f32, py: f32| if up { line - py } else { px - line };
+        self.shape(x, y, w, h, rgb, 0.26 * alpha, move |px, py| round_box(px, py, x, y, w, h, r).max(along(px, py)));
+        self.shape(x, y, w, h, rgb, 0.9 * alpha, move |px, py| round_box(px, py, x, y, w, h, r).max(along(px, py).abs() - 1.0).max(if up { from - px } else { from - py }));
+    }
+
     /// A hairline around a rounded box.
     pub fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, rgb: Rgb, alpha: f32) {
         self.shape(x, y, w, h, rgb, alpha, move |px, py| (round_box(px, py, x, y, w, h, r) + 0.4).abs() - 0.4);

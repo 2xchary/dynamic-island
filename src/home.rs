@@ -18,6 +18,7 @@ use crate::ai::{self, Status, Tool};
 use crate::emu::{self, Emu};
 use crate::game::Game;
 use crate::github::{self, Check, Feed};
+use crate::layout::{self, Ctx, Page, Pool, R};
 use crate::media::{Command, Now};
 use crate::system::{Stats, HISTORY};
 use crate::alerts::Alerts;
@@ -122,6 +123,8 @@ pub struct State {
     pub put_off: Vec<u64>,         // requests put off with Later, until the island closes
     pub room: f32,                 // how much wider than usual the full bar is
     pub light: bool,               // light theme (remembered in Documents\Island\theme.txt)
+    pub pool: Pool,                // the hollows, moving
+    picked: [usize; 8],            // the open hollow of each page, until another is rested on
 }
 
 impl State {
@@ -160,6 +163,56 @@ impl State {
             put_off: Vec::new(),
             room: 0.0,
             light: theme::light(),
+            pool: Pool::default(),
+            picked: [0; 8],
+        }
+    }
+    /// Which layout page and what it needs, for the page showing now.
+    fn layout(&self) -> (Page, Ctx) {
+        let rows = match self.preset {
+            Preset::School => due_rows(&self.agenda).len(),
+            Preset::Create => self.github.items.len(),
+            _ => 0,
+        };
+        let page = match self.preset {
+            Preset::Balanced => Page::Balanced,
+            Preset::Gaming => Page::Gaming,
+            Preset::School => Page::School,
+            Preset::Create => Page::Create,
+            #[cfg(feature = "play")]
+            Preset::Play => Page::Play,
+        };
+        let ctx = Ctx {
+            open: self.picked[self.preset.index()],
+            rows: rows.clamp(1, 4),
+            restart: self.preset == Preset::Gaming && self.restart_due(),
+            hours: (self.stats.uptime / 60) as usize,
+        };
+        (page, ctx)
+    }
+    /// Sends the hollows toward their places and moves them on. True while anything moves.
+    pub fn move_pool(&mut self, dt: f32) -> bool {
+        if self.settings || self.asking() {
+            self.pool.set_goals(&[]);
+            return self.pool.step(dt);
+        }
+        let (page, mut ctx) = self.layout();
+        // the hollow the mouse rests on is the open one, and stays so
+        if let Some((mx, my)) = self.hover {
+            let mine = layout::stretching(page, &ctx);
+            if let Some(i) = mine.into_iter().find(|&i| self.pool.at(i).is_some_and(|(r, _)| r.has(mx, my))) {
+                self.picked[self.preset.index()] = i;
+                ctx.open = i;
+            }
+        }
+        self.pool.set_goals(&layout::hollows(page, &ctx));
+        self.pool.step(dt)
+    }
+    /// Everything in its place, for pictures.
+    pub fn settle_pool(&mut self) {
+        for _ in 0..2 {
+            self.move_pool(0.0);
+            self.pool.settle();
         }
     }
     /// Takes the newest look at the AI tools. Returns true if anything changed.
@@ -196,6 +249,10 @@ impl State {
     /// How wide the tucked bar wants to be.
     pub fn tucked_width(&self) -> f32 {
         if self.bar_words().is_some() { TUCKED_DOING } else if self.focus_showing() { TUCKED_FOCUS } else { TUCKED.0 }
+    }
+    /// Claude's funny word, only while Claude leads and is working.
+    fn funny_word(&self) -> Option<&'static str> {
+        ai::lead(&self.tools).filter(|t| t.is_claude() && t.status == Status::Working).map(|_| crate::words::now())
     }
     /// Whether Claude's plan usage is wanted.
     fn claude_on(&self) -> bool {
@@ -256,11 +313,8 @@ impl State {
     }
 }
 
-const VOLUME_X: f32 = 40.0;
-const VOLUME_W: f32 = 74.0;
-const PREVIOUS_X: f32 = 327.0;
-const PLAY_X: f32 = 362.0;
-const NEXT_X: f32 = 396.0;
+const VOLUME_X: f32 = layout::VOLUME_X;
+const VOLUME_W: f32 = layout::VOLUME_W;
 
 pub fn clock() -> String {
     let now = local_time();
@@ -345,8 +399,8 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
         c.fade = long;
         c.text(words, y, 13.0, 400, 0.85, 0, &match (saver, state.restart_due()) {
             (true, true) => format!("{minutes}m left"),
-            (true, false) => format!("Focus \u{00B7} {minutes}m"),
-            _ => format!("Focus \u{00B7} {minutes}m left"),
+            (true, false) => format!("Focus {minutes}m"),
+            _ => format!("Focus {minutes}m left"),
         });
         c.fade = short;
         c.text(words, y, 11.5, 400, 0.9, 0, &format!("{minutes}m"));
@@ -399,7 +453,6 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
 
 pub fn open(c: &mut Canvas, state: &State) {
     let base = c.fade;
-    let accent = state.preset.accent();
 
     // header: time, date, and which page this is
     enter(c, state, base, 0);
@@ -407,7 +460,7 @@ pub fn open(c: &mut Canvas, state: &State) {
     // with the saver chip there too, the long date has no room
     c.text(90.0, 27.0, 12.0, 400, 0.6, 0, &if state.saver_showing() { short_date() } else { date() });
     let page = if state.settings { "Settings" } else if state.asking() { "Claude" } else { state.preset.name() };
-    tinted(c, accent, |c| c.text(338.0, 27.0, 10.5, 600, 0.9, 2, &page.to_uppercase()));
+    c.text(338.0, 27.0, 12.0, 400, 0.55, 2, page);
     if state.saver_showing() {
         // on every page: a solid lime chip
         c.rect(204.0, 17.0, 60.0, 20.0, 10.0, LIME, 1.0);
@@ -438,31 +491,13 @@ pub fn open(c: &mut Canvas, state: &State) {
     }
     match state.preset {
         Preset::Balanced => {
-            enter(c, state, base, 1);
-            music(c, state, 48.0, music_height(Preset::Balanced));
-            enter(c, state, base, 2);
-            bible_card(c, state, 12.0, 142.0, 416.0, 66.0);
-            rings(c, state, base, 3, 218.0, 72.0, &[if state.claude_on() { claude_usage(state) } else { Ring::real("RAM", state.stats.ram) }, cpu(state), battery(state)]);
-            saver_switch(c, state);
+            balanced(c, state, base);
         }
         Preset::School => {
-            enter(c, state, base, 1);
-            canvas_due(c, state, base);
-            enter(c, state, base, 2);
-            focus(c, state, 12.0, FOCUS_Y, 204.0, FOCUS_H);
-            enter(c, state, base, 3);
-            bible_card(c, state, 224.0, FOCUS_Y, 204.0, FOCUS_H);
-            enter(c, state, base, 4);
-            music(c, state, 242.0, music_height(Preset::School));
+            school(c, state, base);
         }
         Preset::Gaming => {
-            enter(c, state, base, 1);
-            graph(c, state, 48.0, 108.0);
-            rings(c, state, base, 2, 166.0, 70.0, &[cpu(state), Ring::real("GPU", state.game.now.gpu), Ring::real("RAM", state.stats.ram)]);
-            enter(c, state, base, 5);
-            music(c, state, 246.0, music_height(Preset::Gaming));
-            enter(c, state, base, 5);
-            restart_popup(c, state);
+            gaming(c, state, base);
         }
         #[cfg(feature = "play")]
         Preset::Play => play(c, state, base),
@@ -475,18 +510,89 @@ pub fn open(c: &mut Canvas, state: &State) {
     c.shift_y = 0.0;
 }
 
+/// Balanced: the record with the song, the verse, and three reeds that fill and stretch.
+fn balanced(c: &mut Canvas, state: &State, base: f32) {
+    enter(c, state, base, 1);
+    music(c, state, Page::Balanced);
+    enter(c, state, base, 2);
+    bible_row(c, state, layout::VERSE);
+    let items = [if state.claude_on() { claude_usage(state) } else { Ring::real("RAM", state.stats.ram) }, cpu(state), battery(state)];
+    for (i, ring) in items.iter().enumerate() {
+        enter(c, state, base, 3 + i);
+        if let Some((r, _)) = state.pool.at(1 + i) {
+            reed(c, state, r, ring, grow(state, 3 + i));
+            if i == 2 {
+                saver_switch(c, state, r);
+            }
+        }
+    }
+}
+
+/// One reed: a tall hollow whose level fills from the bottom; open, it shows one more figure.
+fn reed(c: &mut Canvas, state: &State, r: R, ring: &Ring, sweep: f32) {
+    let tone = ring.tone.unwrap_or(state.preset.accent());
+    c.hollow(r.x, r.y, r.w, r.h, 22.0);
+    let part = (ring.part * sweep).clamp(0.0, 1.0);
+    let value = match ring.count {
+        Some(p) if sweep < 1.0 => format!("{}%", (p * sweep * 100.0).round() as i32),
+        _ => ring.value.clone(),
+    };
+    let room = r.w - 24.0 - if r.w > 150.0 { 0.0 } else { 14.0 };
+    let (value_wide, label_wide) = (c.width(19.0, 600, &value).min(room), c.width(11.0, 600, &ring.label).min(room));
+    if part > 0.0 {
+        // the level's line stops short of any words it would cross
+        let edge = r.y + r.h * (1.0 - part);
+        let from = if (r.y + 12.0..r.y + 40.0).contains(&edge) {
+            r.x + 12.0 + value_wide + 8.0
+        } else if (r.y + 42.0..r.y + 62.0).contains(&edge) {
+            r.x + 12.0 + label_wide + 8.0
+        } else {
+            f32::MIN
+        };
+        c.level_from(r.x, r.y, r.w, r.h, 22.0, part, true, tone, if ring.sample { 0.6 } else { 1.0 }, from);
+    }
+    let base = c.fade;
+    c.fade = base * ((r.w - 64.0) / 30.0).clamp(0.0, 1.0);
+    c.text_in(r.x + 12.0, r.y + 26.0, 19.0, 600, if ring.sample { 0.55 } else { 1.0 }, room, &value);
+    if ring.alert && !c.light {
+        tinted(c, tone, |c| c.text_in(r.x + 12.0, r.y + 52.0, 11.0, 600, 1.0, room, &ring.label));
+    } else if ring.alert {
+        c.text_in(r.x + 12.0, r.y + 52.0, 11.0, 600, 1.0, room, &ring.label); // plain ink; the fill carries the colour
+    } else {
+        c.text_in(r.x + 12.0, r.y + 52.0, 11.0, 400, 0.6, room, &ring.label);
+    }
+    if r.w > 150.0 {
+        c.fade = base * ((r.w - 150.0) / 40.0).clamp(0.0, 1.0);
+        if let Some(extra) = &ring.extra {
+            c.text(r.right() - 14.0, r.y + 52.0, 11.0, 400, 0.6, 2, extra);
+        }
+        let history = &state.stats.history;
+        if ring.spark && history.len() >= 2 {
+            let (left, right) = (r.x + 96.0, r.right() - 14.0);
+            let (top, bottom) = (r.y + 14.0, r.y + 40.0);
+            let step = (right - left) / (HISTORY - 1) as f32;
+            let first = HISTORY - history.len();
+            let point = |i: usize| (left + (first + i) as f32 * step, bottom - history[i].clamp(0.0, 1.0) * (bottom - top));
+            for i in 0..history.len() - 1 {
+                c.line(point(i), point(i + 1), 1.6, WHITE, 0.85);
+            }
+        }
+    }
+    c.fade = base;
+}
+
 fn bottom_bar(c: &mut Canvas, state: &State) {
     volume(c, state);
     let (words, tone, weight) = match state.status() {
         Status::Open => ("Open", WHITE, 400),
-        Status::Working => ("Working", WHITE, 400),
+        Status::Working => (state.funny_word().unwrap_or("Working"), WHITE, 400),
         Status::Done => ("Done", GREEN, 600),
         Status::NeedsYou => ("Needs you", YELLOW, 600),
         Status::Closed => ("Closed", WHITE, 400),
     };
     let loud = if state.status() == Status::Closed { 0.4 } else { 0.9 };
-    tinted(c, tone, |c| c.text(422.0, BUTTON_Y, 11.0, weight, loud, 2, words));
-    ai_mark(c, state, 350.0, BUTTON_Y, 1.0);
+    tinted(c, tone, |c| c.text(layout::WORDS_RIGHT, BUTTON_Y, 11.0, weight, loud, 2, words));
+    ai_mark(c, state, layout::MASCOT_X, BUTTON_Y, 1.0);
 
     // the pages as one switch: a glass track, and a chip in the page's colour that slides across
     let (left, right) = (button_x(0) - 18.0, button_x(Preset::ALL.len() - 1) + 18.0);
@@ -509,8 +615,7 @@ fn bottom_bar(c: &mut Canvas, state: &State) {
 }
 
 fn button_x(i: usize) -> f32 {
-    // fewer pages are spread a little wider, over the same stretch
-    172.0 + 144.0 / (Preset::ALL.len() - 1) as f32 * i as f32
+    layout::switch_x(i, Preset::ALL.len())
 }
 
 /// A page's icon. `hole` paints the details on the gamepad.
@@ -553,23 +658,15 @@ fn icon(c: &mut Canvas, preset: Preset, x: f32, y: f32, ink: Rgb, alpha: f32, ho
     }
 }
 
-/// Where the music card's buttons sit in each page: the middle of its `music(...)` call.
-fn music_button_y(preset: Preset) -> Option<f32> {
-    match preset { Preset::Balanced => Some(90.0), Preset::School => Some(266.0),Preset::Gaming => Some(269.0), _ => None }
-}
-
-/// How tall this page's music card is.
-fn music_height(preset: Preset) -> f32 {
+fn page_of(preset: Preset) -> Page {
     match preset {
-        Preset::Balanced => 84.0,
-        Preset::School => 48.0,
-        _ => 46.0,
+        Preset::Balanced => Page::Balanced,
+        Preset::Gaming => Page::Gaming,
+        Preset::School => Page::School,
+        Preset::Create => Page::Create,
+        #[cfg(feature = "play")]
+        Preset::Play => Page::Play,
     }
-}
-
-/// The song's progress bar in a card this tall: where it starts and ends, and how far below the middle.
-fn progress_place(h: f32) -> (f32, f32, f32) {
-    (34.0 + (h - 20.0).min(60.0), 242.0, if h > 60.0 { 17.0 } else { 16.0 })
 }
 
 fn minutes(seconds: f64) -> String {
@@ -577,11 +674,10 @@ fn minutes(seconds: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
-/// A click on the progress bar: where in the song to go, if the app allows it.
+/// A click on the song's seek line: where in the song to go, if the app allows it.
 fn seek_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
-    let mid = music_button_y(state.preset)?;
-    let (left, right, down) = progress_place(music_height(state.preset));
-    if (y - mid - down).abs() > 6.0 || x < left - 3.0 || x > right + 3.0 {
+    let (left, right, at) = layout::music(page_of(state.preset)).seek;
+    if (y - at).abs() > 7.0 || x < left - 3.0 || x > right + 3.0 {
         return None;
     }
     let t = state.now.timeline.as_mut().filter(|t| t.can_seek)?;
@@ -591,78 +687,139 @@ fn seek_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
     Some(Command::Seek(to))
 }
 
-fn music(c: &mut Canvas, state: &State, y: f32, h: f32) {
-    c.tile(12.0, y, 416.0, h);
-    let now = &state.now;
+/// The record: a round hollow holding the cover, with the song's progress as a ring around it.
+fn record(c: &mut Canvas, state: &State, r: R) {
+    let (cx, cy) = r.mid();
+    let size = r.w.min(r.h);
     let accent = state.preset.accent();
-    let art = (h - 20.0).min(60.0);
-    let top = y + (h - art) / 2.0;
-    match &now.art {
-        Some(picture) => c.picture(22.0, top, art, 10.0, picture),
+    c.hollow(r.x, r.y, r.w, r.h, size / 2.0);
+    let side = (size - 20.0).max(0.0);
+    match &state.now.art {
+        Some(picture) => c.picture(cx - side / 2.0, cy - side / 2.0, side, side / 2.0, picture),
         None => {
-            // no album picture: a music note on the page's colour
-            c.rect(22.0, top, art, art, 10.0, accent, 0.16);
-            let (cx, cy, k) = (22.0 + art / 2.0, top + art / 2.0, art / 60.0);
+            c.circle(cx, cy, side / 2.0, accent, 0.16);
+            let k = side / 60.0;
             c.circle(cx - 6.0 * k, cy + 11.0 * k, 7.0 * k, accent, 0.85);
             c.line((cx, cy + 11.0 * k), (cx, cy - 15.0 * k), 3.0 * k, accent, 0.85);
             c.line((cx, cy - 15.0 * k), (cx + 11.0 * k, cy - 9.0 * k), 3.0 * k, accent, 0.85);
         }
     }
-    let x = 34.0 + art;
-    let mid = y + h / 2.0;
-    let room = 242.0 - x;
-    if let (true, Some(t)) = (now.has_media, &now.timeline) {
-        // title, artist, and how far into the song it is
-        let tall = h > 60.0;
-        let (left, right, down) = progress_place(h);
-        c.text_in(x, mid - if tall { 20.0 } else { 12.0 }, 14.0, 600, 1.0, room, &now.title);
-        c.text_in(x, mid + if tall { -2.0 } else { 4.0 }, 11.0, 400, 0.55, room, &now.artist);
-        let at = t.seconds(crate::media::ticks_now(), now.playing);
-        let hover = if t.can_seek { lit(state, left - 3.0, mid + down - 6.0, right - left + 6.0, 12.0) } else { 0.0 };
-        let (by, thick, filled) = (mid + down, 3.0 + hover, (right - left) * (at / t.length()).clamp(0.0, 1.0) as f32);
-        c.rect(left, by - thick / 2.0, right - left, thick, thick / 2.0, WHITE, 0.15);
-        c.rect(left, by - thick / 2.0, filled.max(thick), thick, thick / 2.0, accent, 0.95);
-        if hover > 0.0 {
-            c.circle(left + filled, by, 4.5, WHITE, 1.0);
+    if let (true, Some(t)) = (state.now.has_media, &state.now.timeline) {
+        let at = t.seconds(crate::media::ticks_now(), state.now.playing);
+        let part = (at / t.length()).clamp(0.0, 1.0) as f32;
+        c.ring(cx, cy, size / 2.0 - 4.0, 3.5, part, accent, 0.95);
+    }
+}
+
+/// The song: on Balanced the record with title, buttons and seek line beside it; on the other
+/// pages one line along the bottom (and nothing at all while nothing plays).
+fn music(c: &mut Canvas, state: &State, page: Page) {
+    let m = layout::music(page);
+    let (now, accent) = (&state.now, state.preset.accent());
+    let big = page == Page::Balanced;
+    if big {
+        if let Some((r, _)) = state.pool.at(0) {
+            let base = c.fade;
+            c.fade = base * ((r.w.min(r.h) - 14.0) / 30.0).clamp(0.0, 1.0);
+            record(c, state, r);
+            c.fade = base;
         }
-        if tall {
-            c.text(left, by + 13.0, 9.5, 400, 0.5, 0, &minutes(at));
-            c.text(right, by + 13.0, 9.5, 400, 0.5, 2, &minutes(t.length()));
+    } else if !now.has_media {
+        return;
+    } else if let Some(a) = m.art {
+        match &now.art {
+            Some(picture) => c.picture(a.x, a.y, a.w, 9.0, picture),
+            None => {
+                c.rect(a.x, a.y, a.w, a.h, 9.0, accent, 0.16);
+                let (cx, cy, k) = (a.x + a.w / 2.0, a.y + a.h / 2.0, a.w / 60.0);
+                c.circle(cx - 6.0 * k, cy + 11.0 * k, 7.0 * k, accent, 0.85);
+                c.line((cx, cy + 11.0 * k), (cx, cy - 15.0 * k), 3.0 * k, accent, 0.85);
+                c.line((cx, cy - 15.0 * k), (cx + 11.0 * k, cy - 9.0 * k), 3.0 * k, accent, 0.85);
+            }
         }
-    } else if now.has_media {
-        c.text_in(x, mid - 8.0, 14.0, 600, 1.0, room, &now.title);
-        c.text_in(x, mid + 10.0, 11.0, 400, 0.55, room, &now.artist);
+    }
+    let (title, artist) = if big { (15.0, 11.5) } else { (12.5, 11.0) };
+    if now.has_media {
+        c.text_in(m.text_x, m.title_y, title, 600, 1.0, m.room, &now.title);
+        c.text_in(m.text_x, m.artist_y, artist, 400, 0.55, m.room, &now.artist);
+        if let Some(t) = &now.timeline {
+            let (left, right, y) = m.seek;
+            let at = t.seconds(crate::media::ticks_now(), now.playing);
+            let part = (at / t.length()).clamp(0.0, 1.0) as f32;
+            let hover = if t.can_seek { lit(state, left - 3.0, y - 7.0, right - left + 6.0, 14.0) } else { 0.0 };
+            let thick = if big { 3.0 } else { 2.0 } + hover;
+            c.rect(left, y - thick / 2.0, right - left, thick, thick / 2.0, WHITE, 0.15);
+            let filled = ((right - left) * part).max(thick);
+            c.rect(left, y - thick / 2.0, filled, thick, thick / 2.0, accent, 0.95);
+            if hover > 0.0 {
+                c.circle(left + filled, y, 4.5, WHITE, 1.0);
+            }
+            if m.times {
+                c.text(left, y + 13.0, 11.0, 400, 0.5, 0, &minutes(at));
+                c.text(right, y + 13.0, 11.0, 400, 0.5, 2, &minutes(t.length()));
+            }
+        }
     } else {
-        c.text(x, mid - 8.0, 14.0, 600, 0.8, 0, "Nothing playing");
-        c.text(x, mid + 10.0, 11.0, 400, 0.5, 0, "Start music anywhere");
+        c.text(m.text_x, m.title_y, 15.0, 600, 0.8, 0, "Nothing playing");
+        c.text(m.text_x, m.artist_y, 11.5, 400, 0.5, 0, "Start music anywhere");
     }
-
-    // equalizer: moves with the real loudness, in the page's colour
-    for i in 0..9 {
-        let wave = (state.beat * 5.0 + i as f32 * 1.7).sin() * 0.5 + 0.5;
-        let moving = if now.playing { state.level.sqrt() * (0.35 + 0.65 * wave) } else { 0.0 };
-        let bar = (0.15 + 0.85 * moving) * (h - 22.0).min(34.0);
-        let (tone, alpha) = if now.playing { (accent, 0.9) } else { (WHITE, 0.22) };
-        c.rect(252.0 + i as f32 * 6.0, mid - bar / 2.0, 3.0, bar, 1.5, tone, alpha);
+    if big && now.has_media {
+        // equalizer: moves with the real loudness, in the page's colour
+        for i in 0..9 {
+            let wave = (state.beat * 5.0 + i as f32 * 1.7).sin() * 0.5 + 0.5;
+            let moving = if now.playing { state.level.sqrt() * (0.35 + 0.65 * wave) } else { 0.0 };
+            let bar = (0.15 + 0.85 * moving) * 28.0;
+            let (tone, alpha) = if now.playing { (accent, 0.9) } else { (WHITE, 0.22) };
+            c.rect(372.0 + i as f32 * 6.0, m.play.1 - bar / 2.0, 3.0, bar, 1.5, tone, alpha);
+        }
     }
-
-    // previous, play/pause (the one solid button), next
+    // previous, play or pause (the one solid button), next
     let strength = if now.has_media { 1.0 } else { 0.35 };
-    let near = |bx: f32, r: f32| lit(state, bx - r, mid - r, r * 2.0, r * 2.0);
-    c.circle(PREVIOUS_X, mid, 13.0, WHITE, 0.12 * near(PREVIOUS_X, 14.0) * strength);
-    c.circle(NEXT_X, mid, 13.0, WHITE, 0.12 * near(NEXT_X, 14.0) * strength);
-    c.triangle([(PREVIOUS_X - 3.0, mid), (PREVIOUS_X + 5.0, mid - 6.0), (PREVIOUS_X + 5.0, mid + 6.0)], WHITE, 0.8 * strength);
-    c.rect(PREVIOUS_X - 6.0, mid - 6.0, 2.5, 12.0, 1.0, WHITE, 0.8 * strength);
-    let play = 15.0 + near(PLAY_X, 16.0) * 1.5;
-    c.circle(PLAY_X, mid, play, WHITE, 0.95 * strength);
+    let near = |(bx, by, r): (f32, f32, f32)| lit(state, bx - r - 2.0, by - r - 2.0, 2.0 * r + 4.0, 2.0 * r + 4.0);
+    let ((px, py, pr), (qx, qy, qr), (nx, ny, nr)) = (m.previous, m.play, m.next);
+    let k = pr / 13.0;
+    c.circle(px, py, pr, WHITE, 0.12 * near(m.previous) * strength);
+    c.circle(nx, ny, nr, WHITE, 0.12 * near(m.next) * strength);
+    c.triangle([(px - 3.0 * k, py), (px + 5.0 * k, py - 6.0 * k), (px + 5.0 * k, py + 6.0 * k)], WHITE, 0.8 * strength);
+    c.rect(px - 6.0 * k, py - 6.0 * k, 2.5 * k, 12.0 * k, 1.0, WHITE, 0.8 * strength);
+    let (j, grow_play) = (qr / 15.0, 1.0 + near(m.play) * 0.1);
+    c.circle(qx, qy, qr * grow_play, WHITE, 0.95 * strength);
     if now.playing {
-        c.rect(PLAY_X - 5.5, mid - 6.0, 4.0, 12.0, 1.0, INK, 1.0);
-        c.rect(PLAY_X + 1.5, mid - 6.0, 4.0, 12.0, 1.0, INK, 1.0);
+        c.rect(qx - 5.5 * j, qy - 6.0 * j, 4.0 * j, 12.0 * j, 1.0, INK, 1.0);
+        c.rect(qx + 1.5 * j, qy - 6.0 * j, 4.0 * j, 12.0 * j, 1.0, INK, 1.0);
     } else {
-        c.triangle([(PLAY_X - 4.0, mid - 7.0), (PLAY_X + 7.0, mid), (PLAY_X - 4.0, mid + 7.0)], INK, 1.0);
+        c.triangle([(qx - 4.0 * j, qy - 7.0 * j), (qx + 7.0 * j, qy), (qx - 4.0 * j, qy + 7.0 * j)], INK, 1.0);
     }
-    c.triangle([(NEXT_X + 3.0, mid), (NEXT_X - 5.0, mid - 6.0), (NEXT_X - 5.0, mid + 6.0)], WHITE, 0.8 * strength);
-    c.rect(NEXT_X + 3.5, mid - 6.0, 2.5, 12.0, 1.0, WHITE, 0.8 * strength);
+    c.triangle([(nx + 3.0 * k, ny), (nx - 5.0 * k, ny - 6.0 * k), (nx - 5.0 * k, ny + 6.0 * k)], WHITE, 0.8 * strength);
+    c.rect(nx + 3.5 * k, ny - 6.0 * k, 2.5 * k, 12.0 * k, 1.0, WHITE, 0.8 * strength);
+}
+
+/// The song's buttons, and on Balanced the record itself (it plays and pauses).
+fn music_click(state: &State, x: f32, y: f32) -> Option<Command> {
+    if !state.now.has_media {
+        return None;
+    }
+    let page = page_of(state.preset);
+    let m = layout::music(page);
+    let near = |(bx, by, r): (f32, f32, f32), extra: f32| (x - bx).hypot(y - by) <= r + extra;
+    if near(m.play, 4.0) {
+        return Some(Command::Toggle);
+    }
+    if near(m.previous, 4.0) {
+        return Some(Command::Previous);
+    }
+    if near(m.next, 4.0) {
+        return Some(Command::Next);
+    }
+    if page == Page::Balanced {
+        if let Some((r, _)) = state.pool.at(0) {
+            let (cx, cy) = r.mid();
+            if (x - cx).hypot(y - cy) <= r.w.min(r.h) / 2.0 - 8.0 {
+                return Some(Command::Toggle);
+            }
+        }
+    }
+    None
 }
 
 /// The volume bar at the bottom left, the same place on every page.
@@ -699,35 +856,30 @@ fn volume(c: &mut Canvas, state: &State) {
 /// Where the Bible card sits on this page, if it has one: (left, top, width, height).
 fn bible_place(preset: Preset) -> Option<(f32, f32, f32, f32)> {
     match preset {
-        Preset::Balanced => Some((12.0, 142.0, 416.0, 66.0)),
-        Preset::School => Some((224.0, FOCUS_Y, 204.0, FOCUS_H)),
+        Preset::Balanced => Some((layout::VERSE.x, layout::VERSE.y, layout::VERSE.w, layout::VERSE.h)),
+        Preset::School => Some((layout::VERSE_SCHOOL.x, layout::VERSE_SCHOOL.y, layout::VERSE_SCHOOL.w, layout::VERSE_SCHOOL.h)),
         _ => None,
     }
 }
 
-/// The whole card opens Life Bible, where the study plan carries on.
-fn bible_card(c: &mut Canvas, state: &State, x: f32, y: f32, w: f32, h: f32) {
-    let hover = lit(state, x, y, w, h);
-    c.glass_lit(x, y, w, h, 16.0, hover);
-    let mid = y + h / 2.0;
-    // open book, warm pages in a soft square like the album picture
-    let s = (h - 14.0).min(44.0);
+/// Balanced's verse: a bare row straight on the sheet, with a faint fill under the pointer.
+fn bible_row(c: &mut Canvas, state: &State, r: R) {
+    let hover = lit(state, r.x, r.y, r.w, r.h);
+    c.rect(r.x, r.y, r.w, r.h, 12.0, WHITE, 0.07 * hover);
+    let mid = r.y + r.h / 2.0;
+    let s = 26.0;
     let k = s / 44.0;
-    let left = x + 10.0;
-    c.rect(left, mid - s / 2.0, s, s, 10.0 * k, YELLOW, 0.16);
+    let left = r.x + 8.0;
+    c.rect(left, mid - s / 2.0, s, s, 7.0, YELLOW, 0.16);
     c.rect(left + 6.0 * k, mid - 11.0 * k, 15.0 * k, 22.0 * k, 3.0 * k, YELLOW, 0.95);
     c.rect(left + 23.0 * k, mid - 11.0 * k, 15.0 * k, 22.0 * k, 3.0 * k, YELLOW, 0.75);
-    for line in 0..3 {
-        let ly = mid + (-5.5 + line as f32 * 5.0) * k;
-        c.rect(left + 9.0 * k, ly, 9.0 * k, 1.5 * k, 0.75 * k, INK, 0.45);
-        c.rect(left + 26.0 * k, ly, 9.0 * k, 1.5 * k, 0.75 * k, INK, 0.45);
-    }
     let tx = left + s + 12.0;
-    let room = x + w - 44.0 - tx;
-    let wide = w > 300.0;
-    c.text_in(tx, mid - 8.0, if wide { 14.0 } else { 13.0 }, 600, 1.0, room, "Life Bible");
-    c.text_in(tx, mid + 9.0, if wide { 11.0 } else { 10.5 }, 400, 0.55, room, if wide { "Continue your study plan" } else { "Study plan" });
-    arrow(c, x + w - 28.0 + hover * 3.0, mid, hover);
+    let room = r.right() - 30.0 - tx;
+    c.text_in(tx, mid - 7.0, 13.5, 600, 1.0, room, "Life Bible");
+    c.text_in(tx, mid + 8.0, 11.0, 400, 0.55, room, if r.w > 300.0 { "Continue your study plan" } else { "Study plan" });
+    let ax = r.right() - 16.0 + hover * 3.0;
+    c.line((ax - 2.0, mid - 5.5), (ax + 3.5, mid), 2.0, WHITE, 0.7 + 0.25 * hover);
+    c.line((ax + 3.5, mid), (ax - 2.0, mid + 5.5), 2.0, WHITE, 0.7 + 0.25 * hover);
 }
 
 /// The "this opens something" arrow in a soft circle; it nudges right on hover.
@@ -743,17 +895,8 @@ fn on_bible(preset: Preset, x: f32, y: f32) -> bool {
 
 // ---- the School page: Canvas and a focus timer ----
 
-const DUE_Y: f32 = 48.0;
-const DUE_H: f32 = 128.0;
-const DUE_ROW: f32 = 24.0;
-const FOCUS_Y: f32 = 184.0;
-const FOCUS_H: f32 = 50.0;
 const FOCUS_FOR: Duration = Duration::from_secs(25 * 60);
 const FOCUS_DONE_FOR: Duration = Duration::from_secs(10 * 60);
-
-fn due_row_y(i: usize) -> f32 {
-    DUE_Y + 26.0 + i as f32 * DUE_ROW
-}
 
 /// The items shown, soonest first (anything already past drops off by itself).
 fn due_rows(agenda: &Agenda) -> Vec<&Due> {
@@ -770,67 +913,89 @@ fn urgency(due: &Due, now: i64) -> Option<Rgb> {
     }
 }
 
-/// What is due next in Canvas. Without a feed link yet, the tile invites setting one up.
-fn canvas_due(c: &mut Canvas, state: &State, base: f32) {
-    let agenda = &state.agenda;
-    let accent = state.preset.accent();
-    let rows = due_rows(agenda);
-    let (now, offset) = (calendar::now(), calendar::offset());
-    let invite = !agenda.linked || (agenda.problem.is_some() && rows.is_empty());
-    let hover = if invite { lit(state, 12.0, DUE_Y, 416.0, DUE_H) } else { 0.0 };
-    c.glass_lit(12.0, DUE_Y, 416.0, DUE_H, 16.0, hover);
-    c.text(26.0, DUE_Y + 14.0, 8.5, 600, 0.4, 0, "CANVAS \u{00B7} DUE NEXT");
+/// Without a feed link yet, the first hollow invites setting one up.
+fn needs_setup(agenda: &Agenda, rows: &[&Due]) -> bool {
+    !agenda.linked || (agenda.problem.is_some() && rows.is_empty())
+}
 
-    if invite {
-        let mid = DUE_Y + DUE_H / 2.0 + 6.0;
-        calendar_glyph(c, 52.0, mid, accent);
+/// School: the due rows carved into the sheet (each fills as its deadline comes near), the
+/// timer, the verse, and the music.
+fn school(c: &mut Canvas, state: &State, base: f32) {
+    let rows = due_rows(&state.agenda);
+    let n = rows.len().clamp(1, 4);
+    let setup = needs_setup(&state.agenda, &rows);
+    for i in 0..n {
+        enter(c, state, base, 1 + i);
+        let Some((r, round)) = state.pool.at(i) else { continue };
+        match rows.get(i) {
+            Some(due) if !setup => due_row(c, state, r, round, due, grow(state, 1 + i)),
+            _ => due_empty(c, state, r, round, setup),
+        }
+    }
+    enter(c, state, base, 5);
+    if let Some((r, round)) = state.pool.at(n) {
+        focus(c, state, r, round);
+    }
+    bible_row(c, state, layout::VERSE_SCHOOL);
+    music(c, state, Page::School);
+}
+
+/// One due row. Closed it is a single line; open it has room for the course on its own line.
+fn due_row(c: &mut Canvas, state: &State, r: R, round: f32, due: &Due, sweep: f32) {
+    let (now, offset) = (calendar::now(), calendar::offset());
+    let tone = urgency(due, now);
+    let colour = tone.unwrap_or(state.preset.accent());
+    c.hollow(r.x, r.y, r.w, r.h, round);
+    // the fill grows as the deadline comes near: empty a week out, full when it is due
+    let near = 1.0 - (due.when - now).max(0) as f32 / (7.0 * 86400.0);
+    c.level_from(r.x, r.y, r.w, r.h, round, near.clamp(0.04, 1.0) * sweep, false, colour, 1.0, r.bottom() - 7.0);
+    if due.url.starts_with("https://") {
+        c.rect(r.x, r.y, r.w, r.h, round, WHITE, 0.06 * lit(state, r.x, r.y, r.w, r.h));
+    }
+    let label = calendar::when(due, now, offset);
+    let open = ((r.h - 30.0) / 24.0).clamp(0.0, 1.0);
+    let keep = c.fade;
+    let when_wide = c.width(10.5, 600, &label);
+    let draw_when = |c: &mut Canvas, y: f32| match tone {
+        Some(t) if !c.light => tinted(c, t, |c| c.text(r.right() - 14.0, y, 10.5, 600, 0.95, 2, &label)),
+        Some(_) => c.text(r.right() - 14.0, y, 10.5, 600, 1.0, 2, &label),
+        None => c.text(r.right() - 14.0, y, 10.5, 400, 0.6, 2, &label),
+    };
+    if open < 1.0 {
+        c.fade = keep * (1.0 - open);
+        let mid = r.y + 14.0;
+        c.text_in(r.x + 14.0, mid, 10.5, 600, 0.55, 82.0, &due.course);
+        c.text_in(r.x + 106.0, mid, 11.5, 400, 0.92, r.w - 106.0 - 14.0 - when_wide - 12.0, &due.title);
+        draw_when(c, mid);
+    }
+    if open > 0.0 {
+        c.fade = keep * open;
+        c.text_in(r.x + 14.0, r.y + 19.0, 13.5, 600, 1.0, r.w - 28.0 - when_wide - 12.0, &due.title);
+        draw_when(c, r.y + 19.0);
+        c.text_in(r.x + 14.0, r.y + 41.0, 11.0, 400, 0.6, r.w - 28.0, &due.course);
+    }
+    c.fade = keep;
+}
+
+/// The first hollow when there is nothing to list: an invitation to link Canvas, or a clear sky.
+fn due_empty(c: &mut Canvas, state: &State, r: R, round: f32, setup: bool) {
+    let agenda = &state.agenda;
+    c.hollow(r.x, r.y, r.w, r.h, round);
+    let mid = r.y + r.h / 2.0;
+    if setup {
+        c.rect(r.x, r.y, r.w, r.h, round, WHITE, 0.06 * lit(state, r.x, r.y, r.w, r.h));
+        calendar_glyph(c, r.x + 36.0, mid, state.preset.accent());
         let (title, words) = match &agenda.problem {
             Some(problem) if agenda.linked => (problem.as_str(), "Click to check the link in the Canvas file"),
             _ => ("Add your Canvas calendar", "Click, paste your Calendar Feed link, then save"),
         };
-        c.text_in(84.0, mid - 9.0, 14.0, 600, 1.0, 300.0, title);
-        c.text_in(84.0, mid + 10.0, 11.0, 400, 0.55, 300.0, words);
-        arrow(c, 400.0 + hover * 3.0, mid, hover);
-        return;
-    }
-    let week = agenda.items.iter().filter(|d| d.when > now && d.when < now + 7 * 86400).count();
-    let summary = match (agenda.read, week) {
-        (false, _) => String::new(),
-        (true, 0) => "nothing this week".into(),
-        (true, 1) => "1 this week".into(),
-        (true, n) => format!("{n} this week"),
-    };
-    c.text(414.0, DUE_Y + 14.0, 9.5, 400, 0.45, 2, &summary);
-    if rows.is_empty() {
-        let words = if agenda.read { "Nothing due soon \u{2014} you\u{2019}re clear" } else { "Reading Canvas\u{2026}" };
-        c.text(220.0, DUE_Y + DUE_H / 2.0 + 8.0, 12.0, 400, 0.55, 1, words);
-        return;
-    }
-    for (i, due) in rows.into_iter().enumerate() {
-        // rows slide in one after another
-        let e = ease((state.intro - 0.2 - i as f32 * 0.05) / 0.35);
-        c.fade = base * ease((state.intro - 0.06) / 0.38) * e;
-        c.shift_y = (1.0 - e) * 8.0;
-        let y = due_row_y(i);
-        let mid = y + DUE_ROW / 2.0;
-        if lit(state, 16.0, y, 408.0, DUE_ROW) > 0.0 && due.url.starts_with("https://") {
-            c.rect(18.0, y + 1.0, 404.0, DUE_ROW - 2.0, 8.0, WHITE, 0.08);
-        }
-        let tone = urgency(due, now);
-        match tone {
-            Some(t) => {
-                c.circle(30.0, mid, 6.0, t, 0.2);
-                c.circle(30.0, mid, 3.0, t, 1.0);
-            }
-            None => c.circle(30.0, mid, 2.5, accent, 0.8),
-        }
-        c.text_in(42.0, mid, 10.5, 600, 0.5, 74.0, &due.course);
-        c.text_in(122.0, mid, 11.5, 400, 0.92, 196.0, &due.title);
-        let label = calendar::when(due, now, offset);
-        match tone {
-            Some(t) => tinted(c, t, |c| c.text(414.0, mid, 10.5, 600, 0.95, 2, &label)),
-            None => c.text(414.0, mid, 10.5, 400, 0.6, 2, &label),
-        }
+        c.text_in(r.x + 72.0, mid - 9.0, 14.0, 600, 1.0, 300.0, title);
+        c.text_in(r.x + 72.0, mid + 10.0, 11.0, 400, 0.55, 300.0, words);
+        let hover = lit(state, r.x, r.y, r.w, r.h);
+        arrow(c, r.right() - 28.0 + hover * 3.0, mid, hover);
+    } else {
+        let words = if agenda.read { "Nothing due soon, you\u{2019}re clear" } else { "Reading Canvas" };
+        c.text(r.x + r.w / 2.0, mid, 12.0, 400, 0.55, 1, words);
     }
 }
 
@@ -846,62 +1011,64 @@ fn calendar_glyph(c: &mut Canvas, x: f32, y: f32, accent: Rgb) {
     }
 }
 
-/// A 25-minute focus timer: click to start, click again to stop. The ring drains as time goes.
-fn focus(c: &mut Canvas, state: &State, x: f32, y: f32, w: f32, h: f32) {
+/// A 25-minute focus timer: click to start, click again to stop. Its level drains as time goes.
+fn focus(c: &mut Canvas, state: &State, r: R, round: f32) {
     let accent = state.preset.accent();
-    let hover = lit(state, x, y, w, h);
-    c.glass_lit(x, y, w, h, 16.0, hover);
-    let (cx, cy, r) = (x + 28.0, y + h / 2.0, 15.0);
-    c.ring(cx, cy, r, 4.0, 1.0, WHITE, 0.12);
+    let hover = lit(state, r.x, r.y, r.w, r.h);
+    c.hollow(r.x, r.y, r.w, r.h, round);
+    let (cx, cy) = (r.x + 20.0, r.y + r.h / 2.0);
     let left = state.focus_left();
-    let (big, small) = match (left, state.focus_done) {
+    let tx = r.x + 38.0;
+    let room = r.right() - 10.0 - tx;
+    match (left, state.focus_done) {
         (Some(s), _) => {
-            c.ring(cx, cy, r, 4.0, (s / FOCUS_FOR.as_secs_f32()) * grow(state, 2), accent, 0.95);
-            // stop square
+            c.level_from(r.x, r.y, r.w, r.h, round, s / FOCUS_FOR.as_secs_f32(), false, accent, 1.0, r.bottom() - 7.0);
             c.rect(cx - 4.0, cy - 4.0, 8.0, 8.0, 1.5, WHITE, 0.85 + 0.15 * hover);
             let s = s.ceil() as u32;
-            (format!("{}:{:02}", s / 60, s % 60), "Focusing \u{00B7} click to stop")
+            let time = format!("{}:{:02}", s / 60, s % 60);
+            c.text(tx, cy, 13.0, 600, 1.0, 0, &time);
+            let after = tx + c.width(13.0, 600, &time) + 8.0;
+            c.text_in(after, cy, 11.0, 400, 0.6, r.right() - 10.0 - after, "Click to stop");
         }
         (None, Some(_)) => {
-            c.ring(cx, cy, r, 4.0, grow(state, 2), GREEN, 0.95);
-            c.line((cx - 5.0, cy), (cx - 1.5, cy + 3.5), 2.2, GREEN, 1.0);
-            c.line((cx - 1.5, cy + 3.5), (cx + 5.0, cy - 3.5), 2.2, GREEN, 1.0);
-            ("Done".into(), "Nice work \u{00B7} click for another")
+            c.level_from(r.x, r.y, r.w, r.h, round, 1.0, false, GREEN, 1.0, r.bottom() - 7.0);
+            c.line((cx - 5.0, cy), (cx - 1.5, cy + 3.5), 2.2, WHITE, 1.0);
+            c.line((cx - 1.5, cy + 3.5), (cx + 5.0, cy - 3.5), 2.2, WHITE, 1.0);
+            c.text(tx, cy, 13.0, 600, 1.0, 0, "Done");
+            let after = tx + c.width(13.0, 600, "Done") + 8.0;
+            c.text_in(after, cy, 11.0, 400, 0.6, r.right() - 10.0 - after, "Click for another");
         }
         _ => {
-            let grow_play = 1.0 + hover * 0.15;
-            c.triangle([(cx - 3.5 * grow_play, cy - 6.0 * grow_play), (cx + 6.0 * grow_play, cy), (cx - 3.5 * grow_play, cy + 6.0 * grow_play)], WHITE, 0.6 + 0.35 * hover);
-            ("25:00".into(), "Start a focus session")
+            let k = 1.0 + hover * 0.15;
+            c.triangle([(cx - 3.5 * k, cy - 6.0 * k), (cx + 6.0 * k, cy), (cx - 3.5 * k, cy + 6.0 * k)], WHITE, 0.6 + 0.35 * hover);
+            c.text_in(tx, cy, 12.5, 600, 0.9, room, "Focus for 25 minutes");
         }
-    };
-    let tx = x + 54.0;
-    if state.focus_done.is_some() && left.is_none() {
-        tinted(c, GREEN, |c| c.text(tx, cy - 8.0, 15.0, 600, 1.0, 0, &big));
-    } else {
-        c.text(tx, cy - 8.0, 15.0, 600, if left.is_some() { 1.0 } else { 0.75 }, 0, &big);
     }
-    c.text_in(tx, cy + 10.0, 10.5, 400, 0.5, x + w - 10.0 - tx, small);
 }
 
-/// The School page: a Canvas row opens it in the browser; the invite opens the link file;
-/// the focus tile starts or stops the timer.
+/// The School page: a due row opens in the browser; the invite opens the link file; the timer
+/// starts or stops. Each is found where its hollow is drawn right now.
 fn school_click(state: &mut State, x: f32, y: f32) -> Option<Command> {
-    if (12.0..=428.0).contains(&x) && (DUE_Y..=DUE_Y + DUE_H).contains(&y) {
-        let agenda = &state.agenda;
-        let rows = due_rows(agenda);
-        if !agenda.linked || (agenda.problem.is_some() && rows.is_empty()) {
-            calendar::set_up();
-            return Some(Command::Wake);
-        }
-        for (i, due) in rows.into_iter().enumerate() {
-            if (due_row_y(i)..=due_row_y(i) + DUE_ROW).contains(&y) {
-                github::open(&due.url);
+    let (urls, setup) = {
+        let rows = due_rows(&state.agenda);
+        (rows.iter().map(|d| d.url.clone()).collect::<Vec<_>>(), needs_setup(&state.agenda, &rows))
+    };
+    let n = urls.len().clamp(1, 4);
+    for i in 0..n {
+        if state.pool.at(i).is_some_and(|(r, _)| r.has(x, y)) {
+            if setup {
+                calendar::set_up();
                 return Some(Command::Wake);
             }
+            let url = urls.get(i)?;
+            if url.starts_with("https://") {
+                github::open(url);
+                return Some(Command::Wake);
+            }
+            return None;
         }
-        return None;
     }
-    if (12.0..=216.0).contains(&x) && (FOCUS_Y..=FOCUS_Y + FOCUS_H).contains(&y) {
+    if state.pool.at(n).is_some_and(|(r, _)| r.has(x, y)) {
         if state.focus.take().is_none() {
             state.focus = Some(Instant::now() + FOCUS_FOR);
         }
@@ -920,6 +1087,8 @@ struct Ring {
     value: String,
     count: Option<f32>, // when the value is a percentage, it counts up with the sweep
     tone: Option<Rgb>,  // a fixed colour (Claude's orange, a warning); otherwise the page's
+    extra: Option<String>, // a second figure shown when the reed is open
+    spark: bool,           // the open reed draws the last minute
     sample: bool,       // made-up numbers: grey, and marked so
     alert: bool,        // running low or close to a limit: thicker, coloured words
 }
@@ -927,7 +1096,7 @@ struct Ring {
 impl Ring {
     fn real(label: &'static str, part: Option<f32>) -> Ring {
         let value = part.map_or("\u{2013}".into(), |p| format!("{}%", (p * 100.0).round() as i32));
-        Ring { label: label.into(), part: part.unwrap_or(0.0), inner: None, value, count: part, tone: None, sample: false, alert: false }
+        Ring { label: label.into(), part: part.unwrap_or(0.0), inner: None, value, count: part, tone: None, extra: None, spark: false, sample: false, alert: false }
     }
 }
 
@@ -947,17 +1116,19 @@ fn claude_usage(state: &State) -> Ring {
         u64::MAX => "No Claude data".into(),
         _ if highest >= 0.9 => "Nearly at limit".into(),
         _ if highest >= 0.75 => "Near limit".into(),
-        0..=29 => format!("5h \u{00B7} wk {}", percent(week)),
+        0..=29 => "5-hour limit".into(),
         30..=119 => format!("{age} min old"),
         _ => format!("{} h old", age / 60),
     };
     let value = if five.is_some() || week.is_none() { percent(five) } else { format!("wk {}", percent(week)) };
     let tone = if highest >= 0.9 { RED } else if highest >= 0.75 { YELLOW } else { ORANGE };
-    Ring { label, part: five.unwrap_or(0.0), inner: Some(week.unwrap_or(0.0)), value, count: five, tone: Some(tone), sample: false, alert: highest >= 0.75 }
+    Ring { label, part: five.unwrap_or(0.0), inner: Some(week.unwrap_or(0.0)), value, count: five, tone: Some(tone), extra: Some(format!("Week {}", percent(week))), spark: false, sample: false, alert: highest >= 0.75 }
 }
 
 fn cpu(state: &State) -> Ring {
-    Ring::real("CPU", state.stats.cpu)
+    let mut ring = Ring::real("CPU", state.stats.cpu);
+    ring.spark = true;
+    ring
 }
 
 fn battery(state: &State) -> Ring {
@@ -982,9 +1153,10 @@ fn battery(state: &State) -> Ring {
     if state.saver_showing() && !b.charging && (b.plugged || b.percent > 20) {
         (ring.label, ring.tone, ring.alert) = ("Saver on".into(), Some(LIME), true);
     }
-    let (x, y, w, h) = BATTERY;
-    if lit(state, x, y, w, h) > 0.0 {
-        ring.label = if state.show_saver { "Hide saver" } else { "Show saver" }.into();
+    if let Some((r, _)) = state.pool.at(3).filter(|_| state.preset == Preset::Balanced) {
+        if lit(state, r.x, r.y, r.w, r.h) > 0.0 {
+            ring.label = if state.show_saver { "Hide saver" } else { "Show saver" }.into();
+        }
     }
     ring
 }
@@ -993,8 +1165,6 @@ fn battery(state: &State) -> Ring {
 
 /// How long the bar says "Saver on" in words before only the badge stays.
 const SAVER_ANNOUNCED_FOR: Duration = Duration::from_secs(6);
-/// The battery tile on the Balanced page. A click shows or hides battery saver everywhere.
-const BATTERY: (f32, f32, f32, f32) = (296.0, 218.0, 132.0, 72.0);
 
 /// A leaf leaning right, with its vein in the colour behind it. `r` is half its size.
 fn leaf(c: &mut Canvas, x: f32, y: f32, r: f32, ink: Rgb, behind: Rgb) {
@@ -1013,13 +1183,13 @@ fn saver_badge(c: &mut Canvas, x: f32, y: f32, r: f32) {
 }
 
 /// The leaf in the corner of the battery tile: lime when battery saver is shown, crossed out when hidden.
-fn saver_switch(c: &mut Canvas, state: &State) {
-    let (x, y, w, h) = BATTERY;
+fn saver_switch(c: &mut Canvas, state: &State, r: R) {
+    let (x, y, w, h) = (r.x, r.y, r.w, r.h);
     let hover = lit(state, x, y, w, h);
-    c.outline(x, y, w, h, 16.0, WHITE, 0.25 * hover);
-    let (lx, ly) = (x + w - 14.0, y + 14.0);
+    c.outline(x, y, w, h, 22.0, WHITE, 0.25 * hover);
+    let (lx, ly) = (x + w - 16.0, y + 16.0);
     if state.saver_showing() {
-        c.outline(x, y, w, h, 16.0, LIME, 0.8);
+        c.outline(x, y, w, h, 22.0, LIME, 0.8);
         saver_badge(c, lx, ly, 8.0);
     } else if state.show_saver {
         leaf(c, lx, ly, 5.0, LIME, INK);
@@ -1030,8 +1200,7 @@ fn saver_switch(c: &mut Canvas, state: &State) {
 }
 
 fn saver_click(state: &mut State, x: f32, y: f32) -> bool {
-    let (left, top, w, h) = BATTERY;
-    let hit = state.preset == Preset::Balanced && (left..=left + w).contains(&x) && (top..=top + h).contains(&y);
+    let hit = state.preset == Preset::Balanced && state.pool.at(3).is_some_and(|(r, _)| r.has(x, y));
     if hit {
         state.show_saver = !state.show_saver;
         saver::remember(state.show_saver);
@@ -1060,49 +1229,123 @@ mod saver {
         }
     }
 }
-
-/// A row of three ring tiles; each rises in and sweeps up on its own beat, starting at card `k`.
-fn rings(c: &mut Canvas, state: &State, base: f32, k: usize, y: f32, h: f32, items: &[Ring]) {
+/// Gaming: three tall reeds (processor, graphics, memory), and above them the restart reminder
+/// when the laptop has been on too long. The reeds shrink to make room for it.
+fn gaming(c: &mut Canvas, state: &State, base: f32) {
+    let uptime_note = uptime(state.stats.uptime);
+    let late = state.stats.uptime >= state.restart_after;
+    let gpu_note = omen(state);
+    let items = [cpu(state), Ring::real("GPU", state.game.now.gpu), Ring::real("RAM", state.stats.ram)];
+    let notes = [Some((format!("Up {uptime_note}"), late)), None, None];
     for (i, ring) in items.iter().enumerate() {
-        enter(c, state, base, k + i);
-        let sweep = grow(state, k + i);
-        let x = 12.0 + i as f32 * 142.0;
-        c.tile(x, y, 132.0, h);
-        let tone = ring.tone.unwrap_or(state.preset.accent());
-        if ring.sample {
-            tinted(c, GREY, |c| c.text(x + 132.0 - 12.0, y + 13.0, 8.5, 600, 0.8, 2, "SAMPLE"));
-        }
-        let r = (h / 2.0 - 13.0).min(18.0);
-        let (cx, cy) = (x + 14.0 + r, y + h / 2.0);
-        let (thick, strength) = match (ring.alert, ring.sample) {
-            (true, _) => (6.5, 1.0),
-            (_, true) => (4.5, 0.6),
-            _ => (4.5, 0.95),
-        };
-        c.ring(cx, cy, r, thick, ring.part * sweep, tone, strength);
-        if let Some(part) = ring.inner {
-            c.ring(cx, cy, r - 8.0, 3.5, part * sweep, tone, strength * 0.55);
-        }
-        let tx = cx + r + 12.0;
-        let room = x + 132.0 - 8.0 - tx;
-        let value = match ring.count {
-            Some(p) if sweep < 1.0 => format!("{}%", (p * sweep * 100.0).round() as i32),
-            _ => ring.value.clone(),
-        };
-        c.text_in(tx, cy - 8.0, 15.0, 600, if ring.sample { 0.55 } else { 1.0 }, room, &value);
-        if ring.alert {
-            tinted(c, tone, |c| c.text_in(tx, cy + 10.0, 10.5, 600, 1.0, room, &ring.label));
-        } else {
-            c.text_in(tx, cy + 10.0, 10.5, 400, 0.5, room, &ring.label);
+        enter(c, state, base, 1 + i);
+        if let Some((r, _)) = state.pool.at(i) {
+            let open_note = if i == 1 { Some(gpu_note.as_str()) } else { None };
+            tall_reed(c, state, r, ring, grow(state, 1 + i), notes[i].as_ref(), open_note);
         }
     }
+    if state.restart_due() {
+        enter(c, state, base, 4);
+        if let Some((r, _)) = state.pool.at(3) {
+            restart_box(c, state, r, grow(state, 4));
+        }
+    }
+    enter(c, state, base, 5);
+    music(c, state, Page::Gaming);
+}
+
+/// A tall reed: the label, a big number, a note under it, and the level rising from the bottom.
+/// Short (while the restart reminder is up) it keeps only the number and the label. Open, the
+/// processor draws the last minute and the graphics reed says what Omen last noted.
+fn tall_reed(c: &mut Canvas, state: &State, r: R, ring: &Ring, sweep: f32, note: Option<&(String, bool)>, open_note: Option<&str>) {
+    let tone = ring.tone.unwrap_or(state.preset.accent());
+    let short = r.h < 130.0;
+    c.hollow(r.x, r.y, r.w, r.h, 22.0);
+    let part = (ring.part * sweep).clamp(0.0, 1.0);
+    let value = match ring.count {
+        Some(p) if sweep < 1.0 => format!("{}%", (p * sweep * 100.0).round() as i32),
+        _ => ring.value.clone(),
+    };
+    let room = r.w - 24.0;
+    let (value_size, value_y, label_y, note_y) = if short { (19.0, r.y + 22.0, r.y + 42.0, r.y + 42.0) } else { (26.0, r.y + 48.0, r.y + 22.0, r.y + 76.0) };
+    if part > 0.0 {
+        // the level's line stops short of any words it would cross
+        let edge = r.y + r.h * (1.0 - part);
+        let wide = |c: &Canvas, size: f32, weight: i32, text: &str| r.x + 12.0 + c.width(size, weight, text).min(room) + 8.0;
+        let from = if (value_y - 16.0..value_y + 14.0).contains(&edge) {
+            wide(c, value_size, 600, &value)
+        } else if (label_y - 9.0..label_y + 9.0).contains(&edge) {
+            wide(c, 11.0, 600, &ring.label)
+        } else if !short && note.is_some() && (note_y - 9.0..note_y + 9.0).contains(&edge) {
+            wide(c, 11.0, 600, note.map_or("", |n| n.0.as_str()))
+        } else {
+            f32::MIN
+        };
+        c.level_from(r.x, r.y, r.w, r.h, 22.0, part, true, tone, if ring.sample { 0.6 } else { 1.0 }, from);
+    }
+    let open = r.w > 150.0;
+    let sample = if ring.sample { 0.55 } else { 1.0 };
+    c.text_in(r.x + 12.0, value_y, value_size, 600, sample, room, &value);
+    if ring.alert && !c.light {
+        tinted(c, tone, |c| c.text_in(r.x + 12.0, label_y, 11.0, 600, 1.0, room, &ring.label));
+    } else {
+        c.text_in(r.x + 12.0, label_y, 11.0, if ring.alert { 600 } else { 400 }, if ring.alert { 1.0 } else { 0.6 }, room, &ring.label);
+    }
+    if let Some((text, late)) = note {
+        if short {
+            // beside the label, on the right, once there is room
+            if open {
+                let (rx, ry) = (r.right() - 14.0, note_y);
+                if *late && !c.light {
+                    tinted(c, YELLOW, |c| c.text(rx, ry, 11.0, 600, 1.0, 2, text));
+                } else {
+                    c.text(rx, ry, 11.0, if *late { 600 } else { 400 }, if *late { 1.0 } else { 0.6 }, 2, text);
+                }
+            }
+        } else if *late && !c.light {
+            tinted(c, YELLOW, |c| c.text_in(r.x + 12.0, note_y, 11.0, 600, 1.0, room, text));
+        } else {
+            c.text_in(r.x + 12.0, note_y, 11.0, if *late { 600 } else { 400 }, if *late { 1.0 } else { 0.6 }, room, text);
+        }
+    }
+    if !open || short {
+        return;
+    }
+    let keep = c.fade;
+    c.fade = keep * ((r.w - 150.0) / 40.0).clamp(0.0, 1.0);
+    if let Some(text) = open_note {
+        c.text_in(r.x + 12.0, note_y, 11.0, 400, 0.6, room, text);
+    }
+    if ring.spark {
+        // the last minute, newest at the right, drawn in from the left
+        let history = &state.stats.history;
+        let (left, right, top, bottom) = (r.x + 14.0, r.right() - 14.0, r.y + 98.0, r.bottom() - 16.0);
+        c.rect(left, bottom - 0.5, right - left, 1.0, 0.5, WHITE, 0.12);
+        c.rect(left, (top + bottom) / 2.0 - 0.5, right - left, 1.0, 0.5, WHITE, 0.06);
+        if history.len() < 6 {
+            c.text((left + right) / 2.0, (top + bottom) / 2.0, 11.0, 400, 0.5, 1, "Measuring");
+        } else {
+            let step = (right - left) / (HISTORY - 1) as f32;
+            let first = HISTORY - history.len();
+            let reach = left + (right - left) * sweep;
+            let point = |i: usize| (left + (first + i) as f32 * step, bottom - history[i].clamp(0.0, 1.0) * (bottom - top));
+            for i in 0..history.len() - 1 {
+                let (a, b) = (point(i), point(i + 1));
+                if b.0 > reach {
+                    break;
+                }
+                c.line(a, b, 1.8, WHITE, 0.9);
+            }
+        }
+    }
+    c.fade = keep;
 }
 
 /// The mode HP last noted, and how long ago, since it is not asked live.
 fn omen(state: &State) -> String {
     let reading = state.game.now;
     let Some((name, minutes)) = reading.mode else {
-        return if reading.looked { "Omen: \u{2013}".into() } else { "Omen: \u{2026}".into() };
+        return if reading.looked { "Omen: no mode known".into() } else { "Omen: looking".into() };
     };
     let age = match minutes {
         0..=1 => "just now".into(),
@@ -1110,61 +1353,13 @@ fn omen(state: &State) -> String {
         60..=1439 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
     };
-    format!("Omen: {name}  \u{00B7}  {age}")
-}
-
-/// The processor over the last minute, newest at the right. It draws in from the left.
-fn graph(c: &mut Canvas, state: &State, y: f32, h: f32) {
-    let accent = state.preset.accent();
-    c.tile(12.0, y, 416.0, h);
-    c.text(24.0, y + 18.0, 12.0, 600, 0.95, 0, "CPU");
-    c.text(54.0, y + 18.0, 11.0, 400, 0.45, 0, "last minute");
-    let up = format!("up {}", uptime(state.stats.uptime));
-    if state.stats.uptime >= state.restart_after {
-        tinted(c, YELLOW, |c| c.text(230.0, y + 18.0, 11.0, 600, 0.95, 2, &up));
-    } else {
-        c.text(230.0, y + 18.0, 11.0, 400, 0.6, 2, &up);
-    }
-    c.rect(240.0, y + 8.0, 176.0, 21.0, 10.5, WHITE, 0.10);
-    c.text(328.0, y + 18.5, 11.0, 400, 0.75, 1, &omen(state));
-    // faint guide lines at 0% and 50%
-    let base = y + h - 10.0;
-    let height = h - 44.0;
-    c.rect(24.0, base - 0.5, 392.0, 1.0, 0.5, WHITE, 0.10);
-    c.rect(24.0, base - height / 2.0 - 0.5, 392.0, 1.0, 0.5, WHITE, 0.05);
-    let history = &state.stats.history;
-    if history.len() < 2 {
-        c.text(220.0, y + h / 2.0 + 10.0, 11.0, 400, 0.5, 1, "measuring\u{2026}");
-        return;
-    }
-    let step = 392.0 / (HISTORY - 1) as f32;
-    let first = HISTORY - history.len();
-    let reach = 24.0 + 392.0 * grow(state, 1);
-    let point = |i: usize| (24.0 + (first + i) as f32 * step, base - history[i] * height);
-    for i in 0..history.len() - 1 {
-        let (a, b) = (point(i), point(i + 1));
-        if b.0 > reach {
-            break;
-        }
-        c.line((a.0, a.1), (a.0, base), 4.0, accent, 0.10);
-        c.line(a, b, 2.0, accent, 0.95);
-    }
-    // the newest reading, as a dot with a soft halo
-    if let Some(&last) = history.back() {
-        let (lx, ly) = (24.0 + (first + history.len() - 1) as f32 * step, base - last * height);
-        if lx <= reach + 0.5 {
-            c.circle(lx, ly, 6.0, accent, 0.2);
-            c.circle(lx, ly, 3.0, accent, 1.0);
-        }
-    }
+    format!("Omen: {name}, {age}")
 }
 
 // ---- restarting before a game ----
 
-/// How long "Later" puts the popup off.
+/// How long "Later" puts the reminder off.
 const SNOOZE_FOR: Duration = Duration::from_secs(4 * 3600);
-const POPUP: (f32, f32, f32, f32) = (17.0, 84.0, 406.0, 64.0); // over the graph
-const LATER: (f32, f32, f32, f32) = (346.0, 103.0, 58.0, 26.0);
 
 /// 9 hours, unless Documents\Island\restart-hours.txt holds another number. In minutes.
 fn restart_after() -> u64 {
@@ -1181,37 +1376,53 @@ fn uptime(minutes: u64) -> String {
     }
 }
 
-/// A small popup over the graph once the laptop has been on too long.
-fn restart_popup(c: &mut Canvas, state: &State) {
-    if !state.restart_due() {
-        return;
-    }
-    let (x, y, w, h) = POPUP;
-    let mid = y + h / 2.0;
-    c.rect(x, y, w, h, 14.0, INK, 0.97);
-    c.rect(x, y, w, h, 14.0, YELLOW, 0.10);
-    c.outline(x, y, w, h, 14.0, YELLOW, 0.55);
-    // a round arrow: start again
-    let (ix, iy, r) = (x + 28.0, mid, 8.0);
-    c.circle(ix, iy, 17.0, YELLOW, 0.16);
-    let at = |turn: f32| (ix + r * turn.cos(), iy + r * turn.sin());
-    for k in 0..16 {
-        let a = -0.3 + k as f32 * 0.33;
-        c.line(at(a), at(a + 0.33), 2.2, YELLOW, 1.0);
-    }
-    let (tx, ty) = at(-0.3 + 16.0 * 0.33);
-    c.triangle([(tx - 5.0, ty - 2.0), (tx + 4.0, ty - 3.0), (tx + 2.5, ty + 4.5)], YELLOW, 1.0);
-    c.text(x + 56.0, mid - 8.0, 13.0, 600, 1.0, 0, "Restart before you game");
-    c.text(x + 56.0, mid + 10.0, 11.0, 400, 0.65, 0, &format!("On for {} since the last restart", uptime(state.stats.uptime)));
-    let (bx, by, bw, bh) = LATER;
-    c.rect(bx, by, bw, bh, bh / 2.0, WHITE, 0.12 + 0.12 * lit(state, bx, by, bw, bh));
-    c.text(bx + bw / 2.0, by + bh / 2.0, 11.0, 600, 0.9, 1, "Later");
+/// Where "Later" sits in the restart hollow.
+fn later_pill(r: R) -> R {
+    R::new(r.right() - 16.0 - 58.0, r.y + 10.0, 58.0, 26.0)
 }
 
-/// "Later" puts the popup off for a while.
+/// The restart reminder: a hollow with a cell for every hour the laptop has been on, 24 to a row,
+/// white up to the limit and yellow past it. Past three days it shows the latest three rows.
+fn restart_box(c: &mut Canvas, state: &State, r: R, sweep: f32) {
+    c.hollow(r.x, r.y, r.w, r.h, 22.0);
+    let hours = (state.stats.uptime / 60) as usize;
+    let limit = (state.restart_after / 60) as usize;
+    let past = hours.saturating_sub(limit);
+    let title = if past > 0 { "Time to restart" } else { "Restart before you game" };
+    if c.light {
+        c.text(r.x + 16.0, r.y + 22.0, 13.0, 600, 1.0, 0, title); // plain ink; the yellow cells carry the colour
+    } else {
+        tinted(c, YELLOW, |c| c.text(r.x + 16.0, r.y + 22.0, 13.0, 600, 1.0, 0, title));
+    }
+    let line = if past > 0 {
+        format!("On for {}, {} past your reminder", uptime(state.stats.uptime), if past == 1 { "1 hour".to_string() } else { format!("{past} hours") })
+    } else {
+        format!("On for {} since the last restart", uptime(state.stats.uptime))
+    };
+    c.text(r.x + 16.0, r.y + 42.0, 11.0, 400, 0.65, 0, &line);
+    let pill = later_pill(r);
+    c.rect(pill.x, pill.y, pill.w, pill.h, pill.h / 2.0, WHITE, 0.12 + 0.12 * lit(state, pill.x, pill.y, pill.w, pill.h));
+    c.text(pill.x + pill.w / 2.0, pill.y + pill.h / 2.0, 11.0, 600, 0.9, 1, "Later");
+    // the cells
+    let shown = hours.min(layout::CELLS_PER_ROW * 3);
+    let first = hours - shown;
+    let fill = (shown as f32 * sweep).ceil() as usize;
+    for k in 0..fill {
+        let (row, col) = (k / layout::CELLS_PER_ROW, k % layout::CELLS_PER_ROW);
+        let (x, y) = (r.x + 16.0 + col as f32 * 16.0, r.y + 56.0 + row as f32 * 16.0);
+        if first + k >= limit {
+            c.rect(x, y, 12.0, 12.0, 3.0, YELLOW, 0.95);
+        } else {
+            c.rect(x, y, 12.0, 12.0, 3.0, WHITE, 0.5);
+        }
+    }
+}
+
+/// "Later" puts the reminder off for a while.
 fn restart_click(state: &mut State, x: f32, y: f32) -> bool {
-    let (bx, by, bw, bh) = LATER;
-    let hit = state.preset == Preset::Gaming && state.restart_due() && (bx..=bx + bw).contains(&x) && (by..=by + bh).contains(&y);
+    let hit = state.preset == Preset::Gaming
+        && state.restart_due()
+        && state.pool.at(3).is_some_and(|(r, _)| later_pill(r).has(x, y));
     if hit {
         state.snoozed = Some(Instant::now());
     }
@@ -1226,138 +1437,133 @@ use play_page::{play, play_click};
 
 // ---- the Create page: GitHub and Claude ----
 
-const STAT_Y: f32 = 48.0;
-const STAT_H: f32 = 54.0;
-const LIST_Y: f32 = 110.0;
-const LIST_H: f32 = 110.0;
-const ROW_H: f32 = 24.0;
-const LOWER_Y: f32 = 228.0;
-const LOWER_H: f32 = 62.0;
-
-/// What each number tile opens on GitHub.
+/// What each count opens on GitHub.
 const STAT_PAGES: [&str; 3] = ["https://github.com/pulls", "https://github.com/pulls/review-requested", "https://github.com/issues/assigned"];
 
-fn row_y(i: usize) -> f32 {
-    LIST_Y + 7.0 + i as f32 * ROW_H
-}
-
-fn repo_y(i: usize) -> f32 {
-    LOWER_Y + 30.0 + i as f32 * 17.0
-}
-
+/// Create: three counts straight on the sheet, the GitHub rows carved in (each stretches to show
+/// its detail), the recent repositories, the Claude reed, and the music.
 fn create(c: &mut Canvas, state: &State, base: f32) {
     let feed = &state.github;
     let accent = state.preset.accent();
+    let n = feed.items.len().clamp(1, 4);
 
-    // three counts: open pull requests, reviews waiting on you, issues assigned to you
-    let stats = [(feed.prs, "Your PRs", accent), (feed.reviews, "To review", YELLOW), (feed.issues, "Assigned issues", GREEN)];
+    // open pull requests, reviews waiting on you, issues assigned to you
+    let stats = [(feed.prs, "open PRs", accent), (feed.reviews, "to review", YELLOW), (feed.issues, "assigned", GREEN)];
     for (i, (count, label, tone)) in stats.into_iter().enumerate() {
-        enter(c, state, base, 1 + i);
-        let x = 12.0 + i as f32 * 142.0;
-        let hover = lit(state, x, STAT_Y, 132.0, STAT_H);
-        c.glass_lit(x, STAT_Y, 132.0, STAT_H, 16.0, hover);
-        let shown = if feed.read { format!("{}", (count as f32 * grow(state, 1 + i)).round() as u32) } else { "\u{2013}".into() };
-        let busy = count > 0;
-        c.rect(x + 12.0, STAT_Y + 14.0, 3.0, STAT_H - 28.0, 1.5, if busy { tone } else { WHITE }, if busy { 0.95 } else { 0.2 });
-        if busy {
-            tinted(c, tone, |c| c.text(x + 24.0, STAT_Y + 19.0, 20.0, 600, 1.0, 0, &shown));
+        enter(c, state, base, 1);
+        let r = layout::count(i);
+        let hover = lit(state, r.x, r.y, r.w, r.h);
+        let shown = if feed.read { format!("{}", (count as f32 * grow(state, 1)).round() as u32) } else { "\u{2013}".into() };
+        let cy = r.y + r.h / 2.0;
+        let wide = c.width(20.0, 600, &shown);
+        if count > 0 {
+            tinted(c, tone, |c| c.text(r.x + 4.0, cy, 20.0, 600, 1.0, 0, &shown));
         } else {
-            c.text(x + 24.0, STAT_Y + 19.0, 20.0, 600, 0.55, 0, &shown);
+            c.text(r.x + 4.0, cy, 20.0, 600, 0.55, 0, &shown);
         }
-        c.text_in(x + 24.0, STAT_Y + 39.0, 10.5, 400, 0.55, 100.0, label);
-        c.text(x + 132.0 - 14.0 + hover * 2.0, STAT_Y + 19.0, 11.0, 600, 0.25 + 0.5 * hover, 2, "\u{203A}");
+        c.text_in(r.x + 4.0 + wide + 8.0, cy, 11.0, 400, 0.6 + 0.3 * hover, r.w - wide - 12.0, label);
     }
 
     // what moved most recently: your open issues and pull requests
-    enter(c, state, base, 4);
-    c.tile(12.0, LIST_Y, 416.0, LIST_H);
-    if feed.items.is_empty() {
-        let words = match (&feed.problem, feed.read) {
-            (Some(problem), _) => problem.as_str(),
-            (None, false) => "Asking GitHub\u{2026}",
-            (None, true) => "Nothing open that involves you",
-        };
-        c.text(220.0, LIST_Y + LIST_H / 2.0, 12.0, 400, 0.55, 1, words);
-    }
-    for (i, item) in feed.items.iter().take(4).enumerate() {
-        // rows slide in one by one too
-        let e = ease((state.intro - 0.3 - i as f32 * 0.05) / 0.35);
-        c.fade = base * ease((state.intro - 0.24) / 0.38) * e;
-        c.shift_y = (1.0 - e) * 8.0;
-        let y = row_y(i);
-        let mid = y + ROW_H / 2.0;
-        let hover = lit(state, 16.0, y, 408.0, ROW_H);
-        if hover > 0.0 {
-            c.rect(18.0, y + 1.0, 404.0, ROW_H - 2.0, 8.0, WHITE, 0.08);
-        }
-        kind_mark(c, item, 32.0, mid);
-        c.text_in(46.0, mid, 10.5, 600, 0.5, 92.0, &format!("{} #{}", item.repo, item.number));
-        c.text_in(142.0, mid, 11.5, 400, 0.92, 238.0, &item.title);
-        let check = match item.check { Check::Passing => Some(GREEN), Check::Failing => Some(RED), Check::Running => Some(YELLOW), Check::None => None };
-        if let Some(tone) = check {
-            c.circle(392.0, mid, 3.0, tone, 1.0);
-        }
-        c.text(416.0, mid, 10.0, 400, 0.45, 2, &github::ago(item.updated));
-    }
-
-    // lower left: the repositories you pushed to last
-    enter(c, state, base, 5);
-    c.tile(12.0, LOWER_Y, 204.0, LOWER_H);
-    c.text(26.0, LOWER_Y + 13.0, 8.5, 600, 0.4, 0, "RECENT REPOS");
-    for (i, repo) in feed.repos.iter().take(2).enumerate() {
-        let y = repo_y(i);
-        let hover = lit(state, 16.0, y - 9.0, 196.0, 18.0);
-        if hover > 0.0 {
-            c.rect(18.0, y - 8.0, 192.0, 16.0, 6.0, WHITE, 0.08);
-        }
-        c.rect(26.0, y - 4.0, 8.0, 8.0, 2.0, accent, 0.9);
-        c.text_in(42.0, y, 12.0, 600, 0.92, 128.0, &repo.name);
-        c.text(204.0, y, 10.0, 400, 0.45, 2, &github::ago(repo.pushed));
-    }
-
-    // lower right: the AI tools, what they are doing, and how much of Claude's plan is used
-    enter(c, state, base, 6);
-    let x = 224.0;
-    c.tile(x, LOWER_Y, 204.0, LOWER_H);
-    ai_mark(c, state, x + 20.0, LOWER_Y + 18.0, 1.0);
-    let lead = ai::lead(&state.tools);
-    c.text_in(x + 36.0, LOWER_Y + 18.0, 12.5, 600, 1.0, 70.0, lead.map_or("No AI tools on", |t| t.name.as_str()));
-    let usage = state.usage.reading;
-    let five = usage.and_then(|r| r.five_hours).filter(|_| usage.is_some_and(|r| r.minutes_old < 300));
-    let week = usage.and_then(|r| r.week);
-    // plan usage is only known for Claude, so it goes unsaid while another tool is shown
-    let plan = lead.is_some_and(|t| t.is_claude());
-    if plan {
-        c.text(x + 192.0, LOWER_Y + 18.0, 10.0, 400, 0.55, 2, &format!("5h {}  \u{00B7}  wk {}", percent(five), percent(week)));
-    }
-    let mut counts = [0; 3];
-    for tool in state.tools.iter().filter(|t| t.on) {
-        (0..3).for_each(|i| counts[i] += tool.counts[i]);
-    }
-    let [working, needs, done] = counts;
-    if working + needs + done == 0 {
-        c.text(x + 16.0, LOWER_Y + 38.0, 10.5, 400, 0.45, 0, if state.status() == Status::Closed { "Nothing running" } else { "Open" });
-    } else {
-        let parts = [(working, "working", ORANGE), (needs, "waiting", YELLOW), (done, "done", GREEN)];
-        for (slot, (n, word, tone)) in parts.into_iter().enumerate() {
-            let sx = x + 16.0 + [0.0, 68.0, 132.0][slot];
-            let pulse = if word == "waiting" && n > 0 { 0.5 + 0.5 * (state.t * 5.0).sin() } else { 0.0 };
-            if pulse > 0.0 {
-                c.circle(sx + 3.0, LOWER_Y + 38.0, 5.5 + pulse * 1.5, tone, 0.25 * pulse);
+    for i in 0..n {
+        enter(c, state, base, 2 + i.min(2));
+        let Some((r, round)) = state.pool.at(i) else { continue };
+        match feed.items.get(i) {
+            Some(item) => github_row(c, state, r, round, item),
+            None => {
+                c.hollow(r.x, r.y, r.w, r.h, round);
+                let words = match (&feed.problem, feed.read) {
+                    (Some(problem), _) => problem.as_str(),
+                    (None, false) => "Asking GitHub\u{2026}",
+                    (None, true) => "Nothing open that involves you",
+                };
+                c.text_in(r.x + 14.0, r.y + r.h / 2.0, 12.0, 400, 0.55, r.w - 28.0, words);
             }
-            c.circle(sx + 3.0, LOWER_Y + 38.0, 3.0, tone, if n > 0 { 1.0 } else { 0.3 });
-            c.text(sx + 11.0, LOWER_Y + 38.0, 10.5, if n > 0 { 600 } else { 400 }, if n > 0 { 0.9 } else { 0.4 }, 0, &format!("{n} {word}"));
         }
     }
-    // the 5-hour use as a thin bar along the bottom, in Claude's colour (yellow/red near the limit)
-    if !plan {
-        return;
+
+    // the repositories you pushed to last, straight on the sheet
+    enter(c, state, base, 5);
+    for (i, repo) in feed.repos.iter().take(2).enumerate() {
+        let r = layout::repo(i);
+        let hover = lit(state, r.x, r.y, r.w, r.h);
+        let mid = r.y + r.h / 2.0;
+        c.rect(r.x + 2.0, mid - 3.5, 7.0, 7.0, 2.0, accent, 0.9);
+        c.text_in(r.x + 16.0, mid, 11.5, 600, 0.75 + 0.25 * hover, 130.0, &repo.name);
+        c.text(r.right() - 4.0, mid, 11.0, 400, 0.55, 2, &github::ago(repo.pushed));
     }
-    let used = five.unwrap_or(0.0).clamp(0.0, 1.0) * grow(state, 6);
+
+    enter(c, state, base, 6);
+    if let Some((r, round)) = state.pool.at(n) {
+        claude_reed(c, state, r, round, grow(state, 6));
+    }
+    music(c, state, Page::Create);
+}
+
+/// One GitHub row. Closed it is a single line; open it has room for the title on a line of its own.
+fn github_row(c: &mut Canvas, state: &State, r: R, round: f32, item: &github::Item) {
+    c.hollow(r.x, r.y, r.w, r.h, round);
+    c.rect(r.x, r.y, r.w, r.h, round, WHITE, 0.06 * lit(state, r.x, r.y, r.w, r.h));
+    let open = ((r.h - 28.0) / 12.0).clamp(0.0, 1.0);
+    let keep = c.fade;
+    let ago = github::ago(item.updated);
+    let ago_wide = c.width(10.5, 400, &ago);
+    let check = match item.check { Check::Passing => Some((GREEN, "Checks passing")), Check::Failing => Some((RED, "Checks failing")), Check::Running => Some((YELLOW, "Checks running")), Check::None => None };
+    let name = format!("{} #{}", item.repo, item.number);
+    if open < 1.0 {
+        c.fade = keep * (1.0 - open);
+        let mid = r.y + 12.0;
+        kind_mark(c, item, r.x + 18.0, mid);
+        c.text_in(r.x + 32.0, mid, 10.5, 600, 0.55, 96.0, &name);
+        let tx = r.x + 134.0;
+        let tail = if check.is_some() { 24.0 } else { 8.0 };
+        c.text_in(tx, mid, 11.5, 400, 0.92, r.right() - 14.0 - ago_wide - tail - tx, &item.title);
+        if let Some((tone, _)) = check {
+            c.circle(r.right() - 14.0 - ago_wide - 12.0, mid, 3.0, tone, 1.0);
+        }
+        c.text(r.right() - 14.0, mid, 10.5, 400, 0.5, 2, &ago);
+    }
+    if open > 0.0 {
+        c.fade = keep * open;
+        kind_mark(c, item, r.x + 18.0, r.y + 16.0);
+        c.text_in(r.x + 32.0, r.y + 16.0, 13.0, 600, 1.0, r.w - 32.0 - 14.0 - ago_wide - 12.0, &item.title);
+        c.text(r.right() - 14.0, r.y + 16.0, 10.5, 400, 0.5, 2, &ago);
+        let mut x = r.x + 32.0;
+        let words = format!("{}{}", name, if item.pull { if item.draft { ", draft pull request" } else { ", pull request" } } else { ", issue" });
+        c.text_in(x, r.y + 35.0, 11.0, 400, 0.6, 250.0, &words);
+        x += c.width(11.0, 400, &words).min(250.0) + 14.0;
+        if let Some((tone, text)) = check {
+            c.circle(x + 3.0, r.y + 35.0, 3.0, tone, 1.0);
+            c.text_in(x + 12.0, r.y + 35.0, 11.0, 400, 0.6, r.right() - 14.0 - x - 12.0, text);
+        }
+    }
+    c.fade = keep;
+}
+
+/// The Claude reed: the lead tool, Claude's funny word while it works, and the 5-hour use as its level.
+fn claude_reed(c: &mut Canvas, state: &State, r: R, round: f32, sweep: f32) {
+    c.hollow(r.x, r.y, r.w, r.h, round);
+    let usage = state.usage.reading;
+    let five = usage.and_then(|u| u.five_hours).filter(|_| usage.is_some_and(|u| u.minutes_old < 300));
+    let lead = ai::lead(&state.tools);
+    let plan = lead.is_some_and(|t| t.is_claude());
+    let used = five.unwrap_or(0.0).clamp(0.0, 1.0);
     let tone = if used >= 0.9 { RED } else if used >= 0.75 { YELLOW } else { ORANGE };
-    c.rect(x + 16.0, LOWER_Y + 51.0, 172.0, 3.0, 1.5, WHITE, 0.12);
-    if used > 0.0 {
-        c.rect(x + 16.0, LOWER_Y + 51.0, (172.0 * used).max(3.0), 3.0, 1.5, tone, 0.95);
+    if plan && used >= 0.02 {
+        c.level(r.x, r.y, r.w, r.h, round, used.max(0.03) * sweep, false, tone, 1.0);
+    }
+    let mid = r.y + r.h / 2.0;
+    ai_mark(c, state, r.x + 20.0, mid, 0.9);
+    let name = match (state.funny_word(), lead) {
+        (Some(word), _) => word,
+        (None, Some(t)) => t.name.as_str(),
+        (None, None) => "No AI tools on",
+    };
+    let right = if plan { format!("5h {}", percent(five)) } else { String::new() };
+    let wide = c.width(11.0, 600, &right);
+    c.text_in(r.x + 38.0, mid, 12.0, 600, 1.0, r.w - 38.0 - 14.0 - wide - 8.0, name);
+    if plan {
+        c.text(r.right() - 14.0, mid, 11.0, 600, 0.8, 2, &right);
     }
 }
 
@@ -1478,10 +1684,10 @@ fn settings_pages(state: &State) -> usize {
 fn settings(c: &mut Canvas, state: &State) {
     let (x, y, w, h) = SETTINGS;
     let accent = state.preset.accent();
-    c.tile(x, y, w, h);
-    c.text(26.0, y + 14.0, 8.5, 600, 0.4, 0, "AI TOOLS TO DETECT");
+    // no card: the switches are carved straight into the sheet
+    c.text(26.0, y + 14.0, 11.0, 600, 0.7, 0, "AI tools to detect");
     let on = state.tools.iter().filter(|t| t.on).count();
-    c.text(414.0, y + 14.0, 9.5, 400, 0.45, 2, &format!("{on} of {} on", state.tools.len()));
+    c.text(414.0, y + 14.0, 11.0, 400, 0.55, 2, &format!("{on} of {} on", state.tools.len()));
     if state.tools.is_empty() {
         c.text(220.0, 160.0, 12.0, 400, 0.55, 1, "Looking\u{2026}");
     }
@@ -1489,7 +1695,8 @@ fn settings(c: &mut Canvas, state: &State) {
     for (i, tool) in state.tools.iter().skip(page * CELLS).take(CELLS).enumerate() {
         let (x, y, w, h) = cell(i);
         let mid = y + h / 2.0;
-        c.rect(x, y, w, h, 9.0, WHITE, 0.03 + 0.07 * lit(state, x, y, w, h));
+        c.hollow(x, y, w, h, 12.0);
+        c.rect(x, y, w, h, 12.0, WHITE, 0.07 * lit(state, x, y, w, h));
         let shown = if tool.on { tool.status } else { Status::Closed };
         let calm = if shown == Status::Closed { Status::Closed } else { Status::Open };
         if tool.is_claude() {
@@ -1635,44 +1842,29 @@ pub fn click(state: &mut State, x: f32, y: f32) -> Option<Command> {
             return Some(seek);
         }
     }
-    if let (true, Some(mid)) = (state.now.has_media, music_button_y(state.preset)) {
-        if (x - PLAY_X).hypot(y - mid) <= 17.0 {
-            return Some(Command::Toggle);
-        }
-        if (x - PREVIOUS_X).hypot(y - mid) <= 16.0 {
-            return Some(Command::Previous);
-        }
-        if (x - NEXT_X).hypot(y - mid) <= 16.0 {
-            return Some(Command::Next);
-        }
-    }
-    None
+    music_click(state, x, y)
 }
 
-/// The Create page: each count opens its GitHub list, each row its issue, PR or repository.
+/// The Create page: each count opens its GitHub list, each row its issue or pull request, each
+/// repository line its page. Rows are found where they are drawn right now.
 fn create_click(state: &State, x: f32, y: f32) -> Option<Command> {
     let feed = &state.github;
-    if (STAT_Y..=STAT_Y + STAT_H).contains(&y) {
-        let i = ((x - 12.0) / 142.0).floor();
-        if (0.0..3.0).contains(&i) && (x - 12.0 - i * 142.0) <= 132.0 {
-            github::open(STAT_PAGES[i as usize]);
+    for i in 0..3 {
+        if layout::count(i).has(x, y) {
+            github::open(STAT_PAGES[i]);
             return Some(Command::Wake);
         }
     }
-    if (16.0..=424.0).contains(&x) {
-        for (i, item) in feed.items.iter().take(4).enumerate() {
-            if (row_y(i)..=row_y(i) + ROW_H).contains(&y) {
-                github::open(&item.url);
-                return Some(Command::Wake);
-            }
+    for i in 0..feed.items.len().min(4) {
+        if state.pool.at(i).is_some_and(|(r, _)| r.has(x, y)) {
+            github::open(&feed.items[i].url);
+            return Some(Command::Wake);
         }
     }
-    if (16.0..=212.0).contains(&x) {
-        for (i, repo) in feed.repos.iter().take(2).enumerate() {
-            if (y - repo_y(i)).abs() <= 9.0 {
-                github::open(&repo.url);
-                return Some(Command::Wake);
-            }
+    for (i, repo) in feed.repos.iter().take(2).enumerate() {
+        if layout::repo(i).has(x, y) {
+            github::open(&repo.url);
+            return Some(Command::Wake);
         }
     }
     None
@@ -1729,9 +1921,9 @@ pub fn ask_lines(c: &mut Canvas, ask: &Ask) -> Option<Vec<(bool, String)>> {
 fn ask_card(c: &mut Canvas, state: &State) {
     let Some(shown) = &state.ask else { return };
     let base = c.fade;
-    c.tile(ASK.0, ASK.1, ASK.2, ASK.3);
+    // the card is the sheet itself: only the request text and the two buttons are carved in
     c.text_in(24.0, 68.0, 14.0, 600, 1.0, 330.0, &shown.ask.title);
-    let more = if shown.waiting > 1 { format!("{}  \u{00B7}  {} more waiting", shown.ask.place, shown.waiting - 1) } else { shown.ask.place.clone() };
+    let more = if shown.waiting > 1 { format!("{}, {} more waiting", shown.ask.place, shown.waiting - 1) } else { shown.ask.place.clone() };
     c.text_in(24.0, 88.0, 11.0, 400, 0.55, 330.0, &more);
     let later = lit(state, ASK_LATER.0, ASK_LATER.1, ASK_LATER.2, ASK_LATER.3);
     c.rect(ASK_LATER.0, ASK_LATER.1, ASK_LATER.2, ASK_LATER.3, 11.0, WHITE, 0.08 + 0.08 * later);
@@ -1744,7 +1936,7 @@ fn ask_card(c: &mut Canvas, state: &State) {
         }
         return;
     };
-    c.rect(24.0, 102.0, 392.0, 134.0, 8.0, WHITE, 0.05);
+    c.hollow(24.0, 102.0, 392.0, 134.0, 14.0);
     c.mono = true;
     for (i, (first, line)) in lines.iter().enumerate() {
         let y = 112.0 + i as f32 * 14.0;
@@ -1759,11 +1951,11 @@ fn ask_card(c: &mut Canvas, state: &State) {
         let part = shown.hold.filter(|(a, _)| *a == answer).map_or(0.0, |(_, part)| part);
         c.fade = base * if shown.armed { 1.0 } else { 0.35 }; // not yet
         let over = if shown.armed { lit(state, x, y, w, h) } else { 0.0 };
-        c.rect(x, y, w, h, 10.0, tone, 0.10 + 0.08 * over);
+        c.hollow(x, y, w, h, 12.0);
+        c.rect(x, y, w, h, 12.0, tone, 0.08 + 0.08 * over);
         if part > 0.0 {
-            c.rect(x, y, (w * part).max(20.0), h, 10.0, tone, 0.45);
+            c.level_from(x, y, w, h, 12.0, part.max(0.06), false, tone, 1.0, y + h - 8.0);
         }
-        c.outline(x, y, w, h, 10.0, tone, 0.5);
         tinted(c, tone, |c| c.text(x + w / 2.0, y + h / 2.0 - 0.5, 12.0, 600, 1.0, 1, words));
     }
     c.fade = base;

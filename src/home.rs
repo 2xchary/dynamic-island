@@ -27,7 +27,7 @@ use crate::usage::Usage;
 use crate::win::local_time;
 use std::time::{Duration, Instant};
 
-pub const PILL: (f32, f32) = (300.0, 38.0);
+pub const PILL: (f32, f32) = (370.0, 38.0);
 /// The smaller bar against the top edge, while a maximized window is in front.
 pub const TUCKED: (f32, f32) = (176.0, 24.0);
 /// How much wider the bar grows to say something.
@@ -377,7 +377,11 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     let mix = |full: f32, small: f32| full + (small - full) * tuck;
     let base = c.fade;
     let y = mix(PILL.1 / 2.0, TUCKED.1 / 2.0);
-    ai_mark(c, state, mix(32.0, 34.0), y, mix(1.0, 0.65));
+    // at rest the mark and what follows it sit centred together on the full bar
+    let idle = state.alerts.showing().is_none() && state.focus_left().is_none() && state.focus_done.is_none() && !state.saver_announcing() && state.bar_words().is_none() && !state.now.has_media;
+    let reserve = match (state.saver_showing(), state.restart_due()) { (true, true) => 50.0, (true, false) => 26.0, (false, true) => 20.0, _ => 0.0 };
+    let group = if idle { ((PILL.0 - reserve - 30.0 - glance(c, state, 0.0, 0.0, 13.0, 26.0, true, false)) / 2.0).max(12.0) } else { 20.0 };
+    ai_mark(c, state, mix(group + 12.0, 34.0), y, mix(1.0, 0.65));
     // what only the full bar has room for fades out early, what only the small one says fades in late
     let long = base * (1.0 - tuck * 2.5).max(0.0);
     let short = base * ((tuck - 0.5) * 2.0).max(0.0);
@@ -432,12 +436,12 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
             c.text_in(WORDS_X + wide + 10.0, y, 12.0, 400, 0.5, room - wide - 10.0, &now.artist);
         }
         c.fade = short;
-        glance(c, state, 52.0, y, 11.5, 12.0);
+        glance(c, state, 52.0, y, 11.5, 12.0, false, true);
     } else {
         c.fade = long;
-        glance(c, state, 66.0, y, 13.0, 24.0);
+        glance(c, state, group + 30.0, y, 13.0, 26.0, true, true);
         c.fade = short;
-        glance(c, state, 52.0, y, 11.5, 12.0);
+        glance(c, state, 52.0, y, 11.5, 12.0, false, true);
     }
     // battery saver: a lime leaf badge, at the right of the full bar and the left of the small one
     if saver {
@@ -458,30 +462,49 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
 const DOT_X: f32 = 64.0;
 const WORDS_X: f32 = 78.0;
 
-/// The battery (a small cell, filled to its level) and, beside it, the memory in use.
-fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32) {
+/// What the bar says at rest, after the Claude mark: Claude's 5-hour use, the next deadline and
+/// the memory in use, each as plain text with room between. Returns how wide it all is;
+/// `draw` false only measures.
+fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32, full: bool, draw: bool) -> f32 {
     let mut x = x;
-    if let Some(b) = state.stats.battery {
-        let tone = if b.charging { GREEN } else if b.percent <= 20 { RED } else { WHITE };
-        c.outline(x, y - 4.5, 17.0, 9.0, 2.5, WHITE, 0.55);
-        c.rect(x + 2.0, y - 2.5, 13.0 * (b.percent as f32 / 100.0).clamp(0.08, 1.0), 5.0, 1.0, tone, 0.95);
-        c.rect(x + 18.0, y - 2.0, 1.8, 4.0, 0.8, WHITE, 0.55);
-        let text = format!("{}%", b.percent);
-        c.text(x + 26.0, y, size, 600, 0.95, 0, &text);
-        x += 26.0 + c.width(size, 600, &text) + gap;
-    }
-    let readings = [("RAM", state.stats.ram, true)];
-    for (label, value, shown) in readings {
-        if !shown {
-            continue;
+    let start = x;
+    let mut put = |c: &mut Canvas, x: &mut f32, label: &str, text: &str, tone: Option<Rgb>, room: f32| {
+        if !label.is_empty() {
+            if draw {
+                c.text(*x, y, size - 1.5, 400, 0.5, 0, label);
+            }
+            *x += c.width(size - 1.5, 400, label) + 5.0;
         }
-        let Some(v) = value else { continue };
-        c.text(x, y, size - 1.5, 400, 0.5, 0, label);
-        x += c.width(size - 1.5, 400, label) + 5.0;
-        let text = format!("{}%", (v * 100.0).round() as i32);
-        c.text(x, y, size, 600, 0.9, 0, &text);
-        x += c.width(size, 600, &text) + gap;
+        let wide = c.width(size, 600, text).min(room);
+        if draw {
+            match tone {
+                Some(tone) if !c.light => tinted(c, tone, |c| c.text_in(*x, y, size, 600, 1.0, room, text)),
+                _ => c.text_in(*x, y, size, 600, 0.92, room, text),
+            }
+        }
+        *x += wide + gap;
+    };
+    // Claude's 5-hour use, right beside its mark
+    let usage = state.usage.reading;
+    if let Some(used) = usage.and_then(|u| u.five_hours).filter(|_| state.claude_on() && usage.is_some_and(|u| u.minutes_old < 300)) {
+        let tone = if used >= 0.9 { Some(RED) } else if used >= 0.75 { Some(YELLOW) } else { None };
+        put(c, &mut x, "", &format!("{}%", (used * 100.0).round() as i32), tone, 60.0);
     }
+    let mut crowded = false;
+    // the next deadline
+    if full {
+        if let Some(due) = due_rows(&state.agenda).first() {
+            let (now, offset) = (calendar::now(), calendar::offset());
+            let course = due.course.split('-').next().unwrap_or(&due.course).trim();
+            let words = format!("{} {}", course, calendar::when(due, now, offset));
+            put(c, &mut x, "", &words, urgency(due, now), 160.0);
+            crowded = state.saver_showing() || state.restart_due();
+        }
+    }
+    if let Some(v) = state.stats.ram.filter(|_| !crowded) {
+        put(c, &mut x, "RAM", &format!("{}%", (v * 100.0).round() as i32), if v >= 0.9 { Some(RED) } else { None }, 60.0);
+    }
+    (x - start - gap).max(0.0)
 }
 // ---- the open home ----
 

@@ -680,7 +680,7 @@ fn save_picture(file: &str, preset: Preset, open: bool, pretend: Option<ai::Stat
     if open && preset == Preset::Create {
         state.github = github::fetch();
     }
-    if open && preset == Preset::School {
+    if (open && preset == Preset::School) || ics.is_some() {
         state.agenda = match ics {
             Some(path) => calendar::from_text(&std::fs::read_to_string(path).unwrap_or_default()),
             None => calendar::fetch(),

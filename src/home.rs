@@ -432,12 +432,12 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
             c.text_in(WORDS_X + wide + 10.0, y, 12.0, 400, 0.5, room - wide - 10.0, &now.artist);
         }
         c.fade = short;
-        glance(c, state, 52.0, y, 11.5, 12.0, false);
+        glance(c, state, 52.0, y, 11.5, 12.0);
     } else {
         c.fade = long;
-        glance(c, state, 66.0, y, 13.0, 24.0, badges == 0.0);
+        glance(c, state, 66.0, y, 13.0, 24.0);
         c.fade = short;
-        glance(c, state, 52.0, y, 11.5, 12.0, false);
+        glance(c, state, 52.0, y, 11.5, 12.0);
     }
     // battery saver: a lime leaf badge, at the right of the full bar and the left of the small one
     if saver {
@@ -458,8 +458,8 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
 const DOT_X: f32 = 64.0;
 const WORDS_X: f32 = 78.0;
 
-/// The battery (a small cell, filled to its level) and, beside it, the processor and memory in use.
-fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32, ram: bool) {
+/// The battery (a small cell, filled to its level) and, beside it, the memory in use.
+fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32) {
     let mut x = x;
     if let Some(b) = state.stats.battery {
         let tone = if b.charging { GREEN } else if b.percent <= 20 { RED } else { WHITE };
@@ -470,7 +470,7 @@ fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32, ra
         c.text(x + 26.0, y, size, 600, 0.95, 0, &text);
         x += 26.0 + c.width(size, 600, &text) + gap;
     }
-    let readings = [("CPU", state.stats.cpu, true), ("RAM", state.stats.ram, ram)];
+    let readings = [("RAM", state.stats.ram, true)];
     for (label, value, shown) in readings {
         if !shown {
             continue;

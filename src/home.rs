@@ -27,15 +27,15 @@ use crate::usage::Usage;
 use crate::win::local_time;
 use std::time::{Duration, Instant};
 
-pub const PILL: (f32, f32) = (220.0, 32.0);
+pub const PILL: (f32, f32) = (300.0, 38.0);
 /// The smaller bar against the top edge, while a maximized window is in front.
-pub const TUCKED: (f32, f32) = (112.0, 20.0);
+pub const TUCKED: (f32, f32) = (176.0, 24.0);
 /// How much wider the bar grows to say something.
 pub const ALERT_ROOM: f32 = 70.0;
 /// How wide it is when the focus timer has to fit too.
-pub const TUCKED_FOCUS: f32 = 140.0;
+pub const TUCKED_FOCUS: f32 = 130.0;
 /// And when it says what Claude is doing.
-pub const TUCKED_DOING: f32 = 220.0;
+pub const TUCKED_DOING: f32 = 200.0;
 pub const OPEN: (f32, f32) = (440.0, 340.0);
 
 /// The one dark colour, for glyphs on solid buttons.
@@ -371,37 +371,35 @@ fn tinted(c: &mut Canvas, rgb: Rgb, draw: impl FnOnce(&mut Canvas)) {
 // ---- the pill ----
 
 /// The small bar. `tuck` goes from 0 (full size) to 1 (tucked), and everything on it
-/// slides and shrinks between the two, so the change has no jump in it.
+/// slides and shrinks between the two, so the change has no jump in it. The clock is left to
+/// Windows; at rest the bar shows the battery and how hard the laptop is working.
 pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     let mix = |full: f32, small: f32| full + (small - full) * tuck;
     let base = c.fade;
-    let y = mix(16.0, 10.0);
-    ai_mark(c, state, mix(24.0, 34.0), mix(16.0, 9.5), mix(1.0, 0.65));
-    c.text(mix(66.0, 65.5), y, mix(13.0, 11.5), 600, mix(1.0, 0.95), 1, &clock());
+    let y = mix(PILL.1 / 2.0, TUCKED.1 / 2.0);
+    ai_mark(c, state, mix(32.0, 34.0), y, mix(1.0, 0.65));
     // what only the full bar has room for fades out early, what only the small one says fades in late
     let long = base * (1.0 - tuck * 2.5).max(0.0);
     let short = base * ((tuck - 0.5) * 2.0).max(0.0);
-    let (dot, words) = (mix(99.0, 90.0), mix(112.0, 98.0));
+    let (dot, words) = (mix(DOT_X, 56.0), mix(WORDS_X, 64.0));
     if let Some(alert) = state.alerts.showing() {
         // an alert has the bar to itself until it is over
         c.fade = long;
-        c.circle(99.0, y, 3.0, alert.tone, 0.95);
-        tinted(c, alert.tone, |c| c.text_in(112.0, y, 13.0, 600, 0.95, PILL.0 + ALERT_ROOM - 124.0, &alert.text));
+        c.circle(DOT_X, y, 3.0, alert.tone, 0.95);
+        tinted(c, alert.tone, |c| c.text_in(WORDS_X, y, 13.0, 600, 0.95, PILL.0 + ALERT_ROOM - WORDS_X - 14.0, &alert.text));
         c.fade = base;
         return;
     }
     let left = state.focus_left().map(|left| (left / 60.0).ceil() as u32);
     let now = &state.now;
     let saver = state.saver_showing();
+    let due = state.restart_due();
+    let badges = match (saver, due) { (true, true) => 40.0, (true, false) => 24.0, (false, true) => 16.0, _ => 0.0 };
     if let Some(minutes) = left {
         // a focus session outranks the music: how many minutes are left
         c.circle(dot, y, mix(3.0, 2.5), Preset::School.accent(), 0.95);
         c.fade = long;
-        c.text(words, y, 13.0, 400, 0.85, 0, &match (saver, state.restart_due()) {
-            (true, true) => format!("{minutes}m left"),
-            (true, false) => format!("Focus {minutes}m"),
-            _ => format!("Focus {minutes}m left"),
-        });
+        c.text(words, y, 13.0, 400, 0.85, 0, &format!("Focus {minutes}m left"));
         c.fade = short;
         c.text(words, y, 11.5, 400, 0.9, 0, &format!("{minutes}m"));
     } else if state.focus_done.is_some() {
@@ -412,43 +410,79 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
         tinted(c, GREEN, |c| c.text(words, y, 11.5, 600, 0.95, 0, "Done"));
     } else if state.saver_announcing() {
         c.fade = long;
-        c.circle(99.0, y, 3.0, LIME, 0.95);
-        tinted(c, LIME, |c| c.text(112.0, y, 13.0, 600, 0.95, 0, "Saver on"));
+        c.circle(DOT_X, y, 3.0, LIME, 0.95);
+        tinted(c, LIME, |c| c.text(WORDS_X, y, 13.0, 600, 0.95, 0, "Saver on"));
     } else if let Some((tone, text)) = state.bar_words() {
         c.circle(dot, y, mix(3.0, 2.5), tone, 0.95);
-        let badges = match (saver, state.restart_due()) { (true, true) => 34.0, (true, false) => 20.0, (false, true) => 14.0, _ => 0.0 };
         c.fade = long;
-        c.text_in(words, y, 12.0, 400, 0.85, 96.0 + state.room - badges, text);
+        c.text_in(words, y, 12.5, 400, 0.85, PILL.0 + state.room - WORDS_X - 14.0 - badges, text);
         c.fade = short;
-        c.text_in(words, y, 11.0, 400, 0.85, TUCKED_DOING - 110.0 - if state.restart_due() { 10.0 } else { 0.0 }, text);
+        c.text_in(words, y, 11.0, 400, 0.85, TUCKED_DOING - 64.0 - 14.0 - if due { 10.0 } else { 0.0 }, text);
+    } else if now.has_media {
+        c.fade = long;
+        if now.playing {
+            c.circle(DOT_X, y, 3.0, state.preset.accent(), 0.95);
+        } else {
+            c.rect(DOT_X - 0.5, y - 6.0, 1.0, 12.0, 0.5, WHITE, 0.25);
+        }
+        let room = PILL.0 - WORDS_X - 16.0 - badges;
+        let wide = c.width(13.0, 600, &now.title).min(room);
+        c.text_in(WORDS_X, y, 13.0, 600, 0.9, room, &now.title);
+        if room - wide > 60.0 {
+            c.text_in(WORDS_X + wide + 10.0, y, 12.0, 400, 0.5, room - wide - 10.0, &now.artist);
+        }
+        c.fade = short;
+        glance(c, state, 52.0, y, 11.5, 12.0, false);
     } else {
         c.fade = long;
-        if now.has_media {
-            if now.playing { c.circle(99.0, y, 3.0, state.preset.accent(), 0.95); } else { c.rect(98.5, y - 6.0, 1.0, 12.0, 0.5, WHITE, 0.25); }
-            c.text_in(112.0, y, 13.0, 400, 0.7, match (saver, state.restart_due()) { (true, true) => 62.0, (true, false) => 78.0, (false, true) => 86.0, _ => 96.0 }, &now.title);
-        } else {
-            c.rect(98.5, y - 6.0, 1.0, 12.0, 0.5, WHITE, 0.25);
-            let date = short_date();
-            // the badge and the restart dot together leave no room for the weekday
-            let tight = saver && state.restart_due();
-            c.text(112.0, y, 13.0, 400, 0.7, 0, date.split_once(", ").filter(|_| tight).map_or(date.as_str(), |(_, day)| day));
-        }
+        glance(c, state, 66.0, y, 13.0, 24.0, badges == 0.0);
+        c.fade = short;
+        glance(c, state, 52.0, y, 11.5, 12.0, false);
     }
     // battery saver: a lime leaf badge, at the right of the full bar and the left of the small one
     if saver {
         c.fade = long;
-        saver_badge(c, state.room + if state.restart_due() { 187.0 } else { 203.0 }, y, 8.0);
+        saver_badge(c, state.room + PILL.0 - if due { 50.0 } else { 26.0 }, y, 8.0);
         c.fade = short;
         saver_badge(c, 14.0, y, 6.5);
     }
     c.fade = base;
     // a restart is due: a small yellow dot at the right end
-    if state.restart_due() {
+    if due {
         let end = state.tucked_width() - if state.focus_showing() { 8.0 } else { 11.0 };
-        c.circle(mix(206.0 + state.room, end), y, mix(3.0, 2.5), YELLOW, 0.95);
+        c.circle(mix(PILL.0 - 22.0 + state.room, end), y, mix(3.0, 2.5), YELLOW, 0.95);
     }
 }
 
+/// Where the bar's dot and words start on the full bar.
+const DOT_X: f32 = 64.0;
+const WORDS_X: f32 = 78.0;
+
+/// The battery (a small cell, filled to its level) and, beside it, the processor and memory in use.
+fn glance(c: &mut Canvas, state: &State, x: f32, y: f32, size: f32, gap: f32, ram: bool) {
+    let mut x = x;
+    if let Some(b) = state.stats.battery {
+        let tone = if b.charging { GREEN } else if b.percent <= 20 { RED } else { WHITE };
+        c.outline(x, y - 4.5, 17.0, 9.0, 2.5, WHITE, 0.55);
+        c.rect(x + 2.0, y - 2.5, 13.0 * (b.percent as f32 / 100.0).clamp(0.08, 1.0), 5.0, 1.0, tone, 0.95);
+        c.rect(x + 18.0, y - 2.0, 1.8, 4.0, 0.8, WHITE, 0.55);
+        let text = format!("{}%", b.percent);
+        c.text(x + 26.0, y, size, 600, 0.95, 0, &text);
+        x += 26.0 + c.width(size, 600, &text) + gap;
+    }
+    let readings = [("CPU", state.stats.cpu, true), ("RAM", state.stats.ram, ram)];
+    for (label, value, shown) in readings {
+        if !shown {
+            continue;
+        }
+        let Some(v) = value else { continue };
+        c.text(x, y, size - 1.5, 400, 0.5, 0, label);
+        x += c.width(size - 1.5, 400, label) + 5.0;
+        let text = format!("{}%", (v * 100.0).round() as i32);
+        c.text(x, y, size, 600, 0.9, 0, &text);
+        x += c.width(size, 600, &text) + gap;
+    }
+}
 // ---- the open home ----
 
 pub fn open(c: &mut Canvas, state: &State) {

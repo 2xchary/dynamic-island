@@ -424,10 +424,10 @@ pub fn pill(c: &mut Canvas, state: &State, tuck: f32) {
     } else {
         c.fade = long;
         if now.has_media {
-            c.circle(99.0, y, 3.0, if now.playing { state.preset.accent() } else { WHITE }, if now.playing { 0.95 } else { 0.35 });
+            if now.playing { c.circle(99.0, y, 3.0, state.preset.accent(), 0.95); } else { c.rect(98.5, y - 6.0, 1.0, 12.0, 0.5, WHITE, 0.25); }
             c.text_in(112.0, y, 13.0, 400, 0.7, match (saver, state.restart_due()) { (true, true) => 62.0, (true, false) => 78.0, (false, true) => 86.0, _ => 96.0 }, &now.title);
         } else {
-            c.circle(99.0, y, 2.0, WHITE, 0.35);
+            c.rect(98.5, y - 6.0, 1.0, 12.0, 0.5, WHITE, 0.25);
             let date = short_date();
             // the badge and the restart dot together leave no room for the weekday
             let tight = saver && state.restart_due();
@@ -596,7 +596,7 @@ fn bottom_bar(c: &mut Canvas, state: &State) {
 
     // the pages as one switch: a glass track, and a chip in the page's colour that slides across
     let (left, right) = (button_x(0) - 18.0, button_x(Preset::ALL.len() - 1) + 18.0);
-    c.glass(left, BUTTON_Y - 18.0, right - left, 36.0, 18.0);
+    c.hollow(left, BUTTON_Y - 18.0, right - left, 36.0, 18.0);
     let slide = ease(state.intro / 0.3);
     let chip = button_x(state.from.index()) + (button_x(state.preset.index()) - button_x(state.from.index())) * slide;
     c.circle(chip, BUTTON_Y, 14.0, state.preset.accent(), 0.95);
@@ -847,7 +847,7 @@ fn volume(c: &mut Canvas, state: &State) {
         Some(v) => format!("{}%", (v * 100.0).round() as i32),
     };
     if muted {
-        tinted(c, CORAL, |c| c.text(VOLUME_X + VOLUME_W + 10.0, y, 11.0, 600, 0.9, 0, &label));
+        c.text(VOLUME_X + VOLUME_W + 10.0, y, 11.0, 400, 0.5, 0, &label);
     } else {
         c.text(VOLUME_X + VOLUME_W + 10.0, y, 11.0, 400, 0.6, 0, &label);
     }
